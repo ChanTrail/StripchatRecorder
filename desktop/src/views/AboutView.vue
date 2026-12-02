@@ -16,7 +16,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, nextTick } from "vue";
 import { useI18n } from "vue-i18n";
-import { marked } from "marked";
+import { renderMarkdown } from "@/lib/markdown";
 import { getVersion } from "@tauri-apps/api/app";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { invoke } from "@tauri-apps/api/core";
@@ -265,7 +265,7 @@ const changelogHtml = computed(() => {
 	if (updateState.value.phase !== "available") return null;
 	const body = updateState.value.body;
 	if (!body) return null;
-	return marked(body) as string;
+	return renderMarkdown(body);
 });
 
 // ── 更新操作 / Update actions ─────────────────────────────────────────────

@@ -225,6 +225,7 @@
 		"postprocessNoneSelectable": "选中的文件均在处理中或正在录制"
 	},
 	"postprocess": {
+		"loadFailed": "无法加载后处理流水线，请检查连接并重试。",
 		"title": "后处理流水线",
 		"description": "录制合并完成后，视频文件将依次经过以下模块处理",
 		"saving": "保存中…",

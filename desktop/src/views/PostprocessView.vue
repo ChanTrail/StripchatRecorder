@@ -100,19 +100,40 @@ const {
 	addModuleFromWire: addModuleFromWireInternal,
 } = useNodeContextMenu();
 
-onMounted(async () => {
-	await Promise.all([store.fetchModules(), store.fetchPipeline()]);
+const editorReady = ref(false);
+const editorError = ref(false);
+const editorLoading = ref(false);
+
+async function initializeEditor() {
+	if (editorLoading.value) return;
+	editorLoading.value = true;
+	editorError.value = false;
+	editorReady.value = false;
+	try {
+		// 等待两个请求都结束，避免重试与上一轮仍在运行的请求交叉。
+		// Wait for both requests before allowing a retry.
+		const results = await Promise.allSettled([store.fetchModules(), store.fetchPipeline()]);
+		if (results.some((result) => result.status === "rejected")) throw new Error("Load failed");
+	} catch {
+		editorError.value = true;
+		editorLoading.value = false;
+		return;
+	}
+	editorReady.value = true;
+	editorLoading.value = false;
 	if (store.pipeline.inputNodePosition) {
 		inputNodePos.x = store.pipeline.inputNodePosition.x;
 		inputNodePos.y = store.pipeline.inputNodePosition.y;
 	}
-	store.initModuleWatcher(() => {
+	void store.initModuleWatcher(() => {
 		toast(t("postprocess.updatedByOther"), "info");
 	});
 	autoLayoutNodes();
 	await nextTick();
 	fitView(inputNodePos);
-});
+}
+
+onMounted(() => void initializeEditor());
 
 const edges = computed(() => resolvedEdges(store.pipeline));
 
@@ -232,6 +253,7 @@ onUnmounted(() => {
 });
 
 function onGlobalKeydown(e: KeyboardEvent) {
+	if (!editorReady.value) return;
 	if (e.key !== "Delete" && e.key !== "Backspace") return;
 	const tag = (e.target as HTMLElement)?.tagName?.toLowerCase();
 	if (tag === "input" || tag === "textarea" || (e.target as HTMLElement)?.isContentEditable)
@@ -300,6 +322,24 @@ const inputPortConnected = computed(() =>
 			<p class="text-sm text-muted-foreground leading-relaxed max-w-xs">
 				{{ t("postprocess.mobileHint") }}
 			</p>
+		</div>
+
+		<div
+			v-else-if="!editorReady"
+			class="flex flex-col items-center justify-center h-full gap-4 px-8 text-center"
+			role="status"
+		>
+			<p v-if="editorError" class="text-sm text-destructive">
+				{{ t("postprocess.loadFailed") }}
+			</p>
+			<p v-else class="text-sm text-muted-foreground">{{ t("common.loading") }}</p>
+			<button
+				v-if="editorError"
+				class="rounded-md border px-3 py-1.5 text-sm hover:bg-accent"
+				@click="initializeEditor"
+			>
+				{{ t("community.retry") }}
+			</button>
 		</div>
 
 		<template v-else>

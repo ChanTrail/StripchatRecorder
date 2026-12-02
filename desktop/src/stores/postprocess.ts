@@ -10,7 +10,7 @@
  */
 
 import { defineStore } from "pinia";
-import { ref, watch } from "vue";
+import { nextTick, ref, watch } from "vue";
 import { call, on } from "@/lib/api";
 import { useI18n } from "vue-i18n";
 import { useModuleLocaleStore } from "@/stores/moduleLocale";
@@ -319,6 +319,11 @@ export const usePostprocessStore = defineStore("postprocess", () => {
 	 */
 	async function fetchPipeline() {
 		loading.value = true;
+		_loaded = false;
+		if (_saveTimer) {
+			clearTimeout(_saveTimer);
+			_saveTimer = null;
+		}
 		try {
 			const raw = await call<PipelineConfig>("get_pipeline");
 			// 兼容旧格式（无 version 字段）/ Compat with old format (no version field)
@@ -327,9 +332,12 @@ export const usePostprocessStore = defineStore("postprocess", () => {
 				nodes: raw.nodes ?? [],
 				inputNodePosition: raw.inputNodePosition,
 			};
+			// 等待由后端数据触发的响应式更新完成，再允许自动保存。
+			// Flush updates from the server snapshot before enabling auto-save.
+			await nextTick();
+			_loaded = true;
 		} finally {
 			loading.value = false;
-			_loaded = true;
 		}
 	}
 
@@ -338,6 +346,7 @@ export const usePostprocessStore = defineStore("postprocess", () => {
 	 * Save the current pipeline configuration to the backend.
 	 */
 	async function savePipeline() {
+		if (!_loaded || loading.value) return;
 		saving.value = true;
 		_isSavingLocally = true;
 		try {
@@ -360,7 +369,7 @@ export const usePostprocessStore = defineStore("postprocess", () => {
 	watch(
 		pipeline,
 		() => {
-			if (!_loaded) return;
+			if (!_loaded || loading.value) return;
 			if (_saveTimer) clearTimeout(_saveTimer);
 			_saveTimer = setTimeout(() => savePipeline(), 600);
 		},

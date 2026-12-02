@@ -48,6 +48,10 @@ jobs:
         run: pnpm exec vue-tsc --noEmit
         working-directory: frontend
 
+      - name: Test frontend reliability
+        run: pnpm test
+        working-directory: frontend
+
   # ── 桌面端前端类型检查 / Desktop frontend type-check ────────────────────────
   # 同上，仅 vue-tsc 通过即可，不涉及 Rust。
   # Same reasoning — frontend only, no Rust needed.

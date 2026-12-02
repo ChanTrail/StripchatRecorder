@@ -51,42 +51,6 @@ export interface CommunityModule extends RegistryModule {
 	updateAvailable: boolean;
 }
 
-// ─── 平台检测 / Platform Detection ───────────────────────────────────────────
-
-/**
- * 检测当前浏览器/平台对应的平台标识符。
- * 与后端 `current_platform()` 和 release 脚本的 `detectPlatform()` 保持一致。
- *
- * Detect the current browser/platform identifier.
- * Consistent with the backend `current_platform()` and release script `detectPlatform()`.
- */
-function detectPlatform(): string {
-	const ua = navigator.userAgent.toLowerCase();
-	// macOS
-	if (ua.includes("mac os x") || ua.includes("macintosh")) {
-		// Apple Silicon 浏览器会在 ua 中包含 arm 相关信息，或通过 navigator.platform 判断
-		// Apple Silicon browsers include arm info in ua or via navigator.platform
-		const isArm =
-			ua.includes("arm") ||
-			(
-				navigator as unknown as { userAgentData?: { platform?: string } }
-			).userAgentData?.platform
-				?.toLowerCase()
-				.includes("arm") ||
-			false;
-		return isArm ? "darwin-aarch64" : "darwin-x86_64";
-	}
-	// Windows
-	if (ua.includes("win")) {
-		return "windows-x86_64";
-	}
-	// Linux
-	if (ua.includes("aarch64") || ua.includes("arm64")) {
-		return "linux-aarch64";
-	}
-	return "linux-x86_64";
-}
-
 // ─── 版本比较 / Semver Comparison ────────────────────────────────────────────
 
 function compareSemver(a: string, b: string): number {
@@ -263,8 +227,10 @@ export const useCommunityStore = defineStore("community", () => {
 
 			// 4. 从后端获取已安装模块列表（discover_modules 扫描磁盘）
 			//    Get locally installed modules from backend (discover_modules scans disk)
-			const installedList =
-				await call<Array<{ id: string; version: string }>>("list_modules");
+			const [installedList, systemInfo] = await Promise.all([
+				call<Array<{ id: string; version: string }>>("list_modules"),
+				call<{ platform: string }>("get_system_info"),
+			]);
 			const installed = new Map<string, string>(
 				(installedList ?? [])
 					.filter((m) => !m.id.startsWith("__builtin__"))
@@ -272,7 +238,9 @@ export const useCommunityStore = defineStore("community", () => {
 			);
 
 			// 5. 合并安装状态 / Merge installation status
-			const platform = detectPlatform();
+			// 模块运行在后端所在平台，而非访问管理界面的浏览器设备。
+			// Modules run on the backend, not on the device displaying this UI.
+			const platform = systemInfo.platform;
 			modules.value = rawModules.map((rm) => {
 				const platformSupported = platform in (rm.downloads ?? {});
 				const installedVersion = installed.get(rm.id) ?? null;

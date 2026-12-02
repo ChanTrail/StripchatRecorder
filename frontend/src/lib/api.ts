@@ -11,14 +11,11 @@ type EventCallback = (payload: unknown) => void;
 const sseListeners = new Map<string, Set<EventCallback>>();
 /** SSE 是否已连接 / Whether SSE is connected */
 let sseConnected = false;
-/** SSE 连接就绪时的 resolve 函数 / Resolve function called when SSE connection is ready */
-let sseReadyResolve: (() => void) | null = null;
-
-/** SSE 连接就绪的 Promise / Promise that resolves when SSE connection is ready */
-const sseReady: Promise<void> = new Promise((resolve) => {
-	sseReadyResolve = resolve;
+/** 首次连接等待有上限，避免 SSE 不可用时阻塞其他请求。 */
+let resolveInitialSse: () => void;
+const initialSseReady = new Promise<void>((resolve) => {
+	resolveInitialSse = resolve;
 });
-
 /** SSE 重连事件的回调集合 / Callback set for SSE reconnect events */
 let sseReconnectCallbacks: Set<() => void> = new Set();
 /** SSE 断开连接事件的回调集合 / Callback set for SSE disconnect events */
@@ -61,9 +58,8 @@ export function startTokenRenew() {
 		try {
 			await httpCall("renew_token", {});
 		} catch {
-			// 续期失败说明 token 已过期，清除本地 token
-			// Renewal failed means token expired; clear local token
-			localStorage.removeItem("admin_token");
+			// 仅 401 会在 httpCall 中清除 token；短暂网络故障不应导致登出。
+			// httpCall clears invalid tokens on 401; transient network failures must not log users out.
 		}
 	}, INTERVAL_MS);
 }
@@ -80,13 +76,21 @@ function ensureSse() {
 	sseConnected = true;
 	let isFirstConnect = true;
 	let isDisconnected = false;
+	let initialWaitExpired = false;
+	// Give a healthy SSE connection a moment to open before operations emit events,
+	// but never let a slow or blocked stream prevent the rest of the UI from working.
+	const initialTimeout = setTimeout(() => {
+		initialWaitExpired = true;
+		resolveInitialSse();
+	}, 2000);
 
 	const connect = () => {
 		const es = new EventSource("/api/events");
 
 		es.onopen = () => {
-			sseReadyResolve?.();
-			if (!isFirstConnect) {
+			clearTimeout(initialTimeout);
+			resolveInitialSse();
+			if (!isFirstConnect || isDisconnected || initialWaitExpired) {
 				sseReconnectCallbacks.forEach((cb) => cb());
 			}
 			isFirstConnect = false;
@@ -105,9 +109,13 @@ function ensureSse() {
 
 		es.onerror = () => {
 			es.close();
-			if (!isFirstConnect && !isDisconnected) {
+			clearTimeout(initialTimeout);
+			resolveInitialSse();
+			if (!isDisconnected) {
 				isDisconnected = true;
-				sseDisconnectCallbacks.forEach((cb) => cb());
+				// 首次连接失败时仍允许使用 REST 页面；已有连接断开则显示遮罩。
+				// An initial failure must not block REST pages; notify for established connections.
+				if (!isFirstConnect) sseDisconnectCallbacks.forEach((cb) => cb());
 			}
 			setTimeout(connect, 3000);
 		};
@@ -140,10 +148,12 @@ export async function call<T = unknown>(
  * @returns 取消订阅函数 / Unsubscribe function
  */
 export async function on(event: string, cb: EventCallback): Promise<() => void> {
-	ensureSse();
-	await sseReady;
 	if (!sseListeners.has(event)) sseListeners.set(event, new Set());
 	sseListeners.get(event)!.add(cb);
+	// 先注册监听器；正常连接会等待建立，失败或超时后不阻塞页面。
+	// Register first; wait briefly for a healthy connection, but not indefinitely.
+	ensureSse();
+	await initialSseReady;
 	return () => sseListeners.get(event)?.delete(cb);
 }
 

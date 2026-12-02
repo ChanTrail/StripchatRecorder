@@ -410,6 +410,7 @@ pub async fn get_system_info() -> CmdResult<serde_json::Value> {
 	let cap = (cpu_count * 2).max(1);
 	Ok(serde_json::json!({
 		"cpuCount": cpu_count,
+		"platform": community::current_platform(),
 		"maxPpConcurrentCap": cap,
 		"maxConcurrentCap": cap,
 	}))

@@ -21,6 +21,9 @@ pub async fn get_settings(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemInfo {
+	/// 后端运行平台，用于选择兼容的社区模块。
+	/// Backend platform used to select compatible community modules.
+	pub platform: &'static str,
 	/// 逻辑 CPU 核心数 / Logical CPU core count
 	pub cpu_count: usize,
 	/// 后处理并发数的输入上限（= 逻辑核数，与后端 resolve_concurrency 的 cap 一致）
@@ -39,6 +42,7 @@ pub async fn get_system_info() -> ApiResult<SystemInfo> {
 	// pp cap matches resolve_concurrency: logical core count (measured: decode-type
 	// pp saturates a 32-core box at ~12); recordings are uncapped → no cap field
 	Ok(Json(SystemInfo {
+		platform: crate::postprocess::community::current_platform(),
 		cpu_count,
 		max_pp_concurrent_cap: cpu_count.max(1),
 	}))

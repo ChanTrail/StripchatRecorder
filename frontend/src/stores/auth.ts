@@ -14,6 +14,9 @@ const TOKEN_KEY = "admin_token";
 export const useAuthStore = defineStore("auth", () => {
 	const token = ref<string | null>(localStorage.getItem(TOKEN_KEY));
 	const isLoggedIn = ref(token.value !== null);
+	// 刷新页面后恢复已有会话时，也要恢复定期续期。
+	// Resume periodic renewal when a saved session is restored after a page reload.
+	if (token.value) startTokenRenew();
 	const passwordSet = ref<boolean | null>(null);
 	/** 用户显式选择"无密码"模式 / Whether the user opted into no-password mode */
 	const passwordDisabled = ref<boolean>(false);

@@ -225,6 +225,7 @@
 		"postprocessNoneSelectable": "Selected files are either being processed or currently recording"
 	},
 	"postprocess": {
+		"loadFailed": "Could not load the post-processing pipeline. Check your connection and try again.",
 		"title": "Post-process Pipeline",
 		"description": "After recording merge completes, video files will be processed through the following modules in order",
 		"saving": "Saving…",

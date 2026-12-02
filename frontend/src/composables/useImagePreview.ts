@@ -28,7 +28,7 @@ async function fetchAuthImage(url: string): Promise<string> {
 	const headers: Record<string, string> = {};
 	// 仅同源请求附带认证头，避免把后台 token 泄露给第三方域
 	// Only attach the token to same-origin requests — never leak it to third-party hosts
-	if (token && (url.startsWith("/") || url.startsWith(window.location.origin))) {
+	if (token && new URL(url, window.location.href).origin === window.location.origin) {
 		headers["Authorization"] = `Bearer ${token}`;
 	}
 	const res = await fetch(url, { headers });

@@ -11,7 +11,7 @@ import { useCommunityStore } from "@/stores/community";
 import type { CommunityModule } from "@/stores/community";
 import { useSettingsStore } from "@/stores/settings";
 import { useNotify } from "@/composables/useNotify";
-import { marked } from "marked";
+import { renderMarkdown } from "@/lib/markdown";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -56,6 +56,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
 	document.removeEventListener("click", onDocClick);
+	cancelReadme();
 });
 
 // ─── 首次进入警告 / First-visit Terms Dialog ──────────────────────────────────
@@ -200,6 +201,12 @@ const allPlatforms = [
 const readmeHtml = ref<string | null>(null);
 const readmeLoading = ref(false);
 const readmeFailed = ref(false);
+let readmeRequest: AbortController | null = null;
+
+function cancelReadme() {
+	readmeRequest?.abort();
+	readmeRequest = null;
+}
 
 function repoReadmeUrls(repo: string): [string, string] {
 	const r = repo.replace(/\/$/, "");
@@ -224,6 +231,9 @@ function applyMirror(url: string, mirror: string | null | undefined): string {
 }
 
 async function loadReadme(repo: string) {
+	cancelReadme();
+	const request = new AbortController();
+	readmeRequest = request;
 	readmeHtml.value = null;
 	readmeFailed.value = false;
 	readmeLoading.value = true;
@@ -233,29 +243,35 @@ async function loadReadme(repo: string) {
 		const urls = [applyMirror(masterUrl, mirror), applyMirror(mainUrl, mirror)];
 		let text: string | null = null;
 		for (const url of urls) {
-			const res = await fetch(url);
+			const res = await fetch(url, { signal: request.signal });
 			if (res.ok) {
 				text = await res.text();
 				break;
 			}
 		}
+		if (readmeRequest !== request) return;
 		if (text === null) {
 			readmeFailed.value = true;
 		} else {
-			readmeHtml.value = await Promise.resolve(marked(text));
+			readmeHtml.value = renderMarkdown(text);
 		}
 	} catch {
-		readmeFailed.value = true;
+		if (readmeRequest === request) readmeFailed.value = true;
 	} finally {
-		readmeLoading.value = false;
+		if (readmeRequest === request) {
+			readmeLoading.value = false;
+			readmeRequest = null;
+		}
 	}
 }
 
 watch(selectedMod, (m) => {
 	if (m?.repo) loadReadme(m.repo);
 	else {
+		cancelReadme();
 		readmeHtml.value = null;
 		readmeFailed.value = false;
+		readmeLoading.value = false;
 	}
 });
 </script>

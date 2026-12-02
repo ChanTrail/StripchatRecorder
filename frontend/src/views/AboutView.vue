@@ -9,7 +9,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, nextTick } from "vue";
 import { useI18n } from "vue-i18n";
-import { marked } from "marked";
+import { renderMarkdown } from "@/lib/markdown";
 import {
 	Bug,
 	ExternalLink,
@@ -257,7 +257,7 @@ async function toggleChangelog() {
 const changelogHtml = computed(() => {
 	const notes = updateInfo.value?.release?.release_notes;
 	if (!notes) return null;
-	return marked(notes) as string;
+	return renderMarkdown(notes);
 });
 
 // ── API ───────────────────────────────────────────────────────────────────
