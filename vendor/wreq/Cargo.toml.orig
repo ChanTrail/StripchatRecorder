@@ -1,6 +1,6 @@
 [package]
 name = "wreq"
-version = "0.16.4"
+version = "0.16.5"
 description = "An ergonomic, privacy-aware Rust HTTP Client"
 keywords = ["http", "client", "websocket", "ja3", "ja4"]
 categories = ["web-programming::http-client"]
@@ -32,6 +32,9 @@ charset = ["dep:encoding_rs", "dep:mime"]
 
 # Enable cookies store support.
 cookies = ["dep:cookie"]
+
+# Restrict cookie domains using the Public Suffix List.
+cookies-psl = ["cookies", "dep:psl"]
 
 # Enable gzip decompression support.
 gzip = ["dep:tower-http", "tower-http?/decompression-gzip"]
@@ -134,6 +137,7 @@ webpki-root-certs = { version = "1.0.7", optional = true }
 
 ## cookies
 cookie = { version = "0.18", optional = true }
+psl = { version = "2.1", optional = true }
 
 ## tower http
 tower-http = { version = "0.6.8", default-features = false, optional = true }

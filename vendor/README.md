@@ -1,10 +1,10 @@
 # Vendored crates / 内嵌依赖
 
-## wreq 0.16.4
+## wreq 0.16.5
 
-本目录是 `wreq` 0.16.4 的 vendored 副本，带一处私有补丁：
+本目录是 `wreq` 0.16.5 的 vendored 副本，带一处私有补丁：
 
-This directory vendors `wreq` 0.16.4 with one private patch:
+This directory vendors `wreq` 0.16.5 with one private patch:
 
 - **`TlsOptions::ech_config_list`**（`src/tls.rs` + `src/tls/conn.rs`）：
   新增 `ECHConfigList` 注入点，在 `setup_ssl`/`setup_ssl2` 握手前调用

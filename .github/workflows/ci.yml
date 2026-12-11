@@ -175,6 +175,18 @@ jobs:
           $toolchain = ($env:GITHUB_WORKSPACE -replace '\\', '/') + '/cmake/boringssl-win-arm64.cmake'
           "CMAKE_TOOLCHAIN_FILE=$toolchain" >> $env:GITHUB_ENV
 
+      # ── Windows x64 NASM 引导 / Windows x64 NASM bootstrap ──
+      # GitHub Windows x64 运行器不预装 NASM；复用仓库脚本中固定版本、固定哈希
+      # 的便携版引导，确保直接执行 cargo 的 CI 步骤与本地脚本行为一致。
+      #
+      # GitHub's Windows x64 runners do not ship NASM; reuse the repository
+      # script's pinned-version, pinned-hash portable bootstrap so CI steps that
+      # invoke cargo directly behave consistently with local scripts.
+      - name: Bootstrap NASM (Windows x64)
+        if: runner.os == 'Windows' && runner.arch == 'X64'
+        shell: pwsh
+        run: node scripts/windows-build-tools.js --github-path
+
       - name: Check
         run: cargo check --manifest-path backend/Cargo.toml
         env:

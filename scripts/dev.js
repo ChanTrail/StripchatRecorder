@@ -27,6 +27,7 @@ const {
 	run,
 	buildModules,
 	installFrontend,
+	withWindowsBuildToolsEnv,
 } = require("./common");
 
 /** 模块二进制的目标目录（后端运行时从此处加载）
@@ -65,5 +66,5 @@ buildModules("debug", MODULES_OUT, null, platform);
 // ── Step 4: 启动后端 / Start backend ─────────────────────────────────────────
 step(4, TOTAL, "Starting backend (debug)");
 run(`cargo run --manifest-path "${BACKEND_MANIFEST}"`, {
-	env: { ...process.env, CARGO_TARGET_DIR: BACKEND_TARGET },
+	env: withWindowsBuildToolsEnv({ CARGO_TARGET_DIR: BACKEND_TARGET }),
 });

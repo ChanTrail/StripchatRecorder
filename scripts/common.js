@@ -11,6 +11,8 @@ const { execSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 
+const { withWindowsBuildToolsEnv } = require("./windows-build-tools");
+
 // ── 路径常量 / Path constants ────────────────────────────────────────────────
 
 const ROOT = path.resolve(__dirname, "..");
@@ -270,18 +272,22 @@ function listDir(dir, prefix = "") {
 /**
  * 构造用于本机原生 check/clippy 的环境变量对象。
  * 删除 CARGO_BUILD_TARGET，防止交叉编译场景下空字符串被 Cargo 当成 --target 使用
- * 而触发 "error: target was empty"。
+ * 而触发 "error: target was empty"；Windows x64 上同时按需引导便携版 NASM，
+ * 供 btls-sys/BoringSSL 的 CMake 配置找到汇编器。
  *
  * Build an env object suitable for native check/clippy invocations.
  * CARGO_BUILD_TARGET is removed so that an empty string set by CI (when no
  * cross-compile target is defined in the matrix) is not forwarded to Cargo
- * as an empty --target, which would produce "error: target was empty".
+ * as an empty --target, which would produce "error: target was empty". On
+ * Windows x64 it also bootstraps portable NASM when needed so btls-sys/BoringSSL's
+ * CMake configuration can find the assembler.
  *
- * @param {Record<string,string>} extra  额外要叠加的环境变量 / Extra variables to merge in
+ * Params：
+ * - {Record<string,string>} extra 额外要叠加的环境变量 / Extra variables to merge in
  * @returns {Record<string,string>}
  */
 function nativeCargoEnv(extra = {}) {
-	const env = { ...process.env, ...extra };
+	const env = withWindowsBuildToolsEnv(extra);
 	delete env.CARGO_BUILD_TARGET;
 	return env;
 }
@@ -462,6 +468,7 @@ module.exports = {
 	isStaleModuleBinary,
 	removeStaleModuleBinaries,
 	nativeCargoEnv,
+	withWindowsBuildToolsEnv,
 	step,
 	header,
 	run,

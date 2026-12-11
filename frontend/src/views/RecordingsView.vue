@@ -39,7 +39,7 @@ import {
 	TableHeader,
 	TableRow,
 } from "@/components/ui/table";
-import { ChevronRight, ChevronDown, Image, Loader2 } from "@lucide/vue";
+import { ChevronRight, ChevronDown, Image, Loader2, Play, Clapperboard, Trash2 } from "@lucide/vue";
 import RecordingRow from "@/components/RecordingRow.vue";
 import ImagePreviewDialog from "@/components/ImagePreviewDialog.vue";
 import SegmentStatsBadges from "@/components/SegmentStatsBadges.vue";
@@ -47,11 +47,15 @@ import PostprocessProgressCell from "@/components/PostprocessProgressCell.vue";
 import { formatSize, formatDuration } from "@/utils/format";
 import { useI18n } from "vue-i18n";
 import { useMobileLayout } from "@/composables/useMobileLayout";
+import { useScrollbar } from "@/composables/useScrollbar";
 
 const { toast, confirm } = useNotify();
 const { t } = useI18n();
 const ppStore = usePostprocessStore();
 const { isMobile } = useMobileLayout();
+/** 主滚动容器引用（挂载隐藏式滚动条）/ Main scroll container ref (overlay scrollbar) */
+const scrollEl = ref<HTMLElement | null>(null);
+useScrollbar(scrollEl);
 /** 事件取消订阅函数列表 / Event unsubscribe function list */
 const unlisteners: (() => void)[] = [];
 /** 本地已发起删除的文件路径集合（用于过滤 recording-deleted 事件通知）/ Locally deleted paths (to filter recording-deleted notifications) */
@@ -737,7 +741,17 @@ onUnmounted(() => headerRo?.disconnect());
 			</div>
 		</header>
 
-		<div class="px-4 flex-1 overflow-y-auto">
+		<!-- 主滚动容器：scrollbar-overlay 统一隐藏式细滚动条，scrollbar-gutter
+			恒预留滚动条位——文件列表加载/删除导致溢出状态切换时滚动条出现消失，
+			无 gutter 预留则容器宽度抖动、sticky 头部与列表内容水平跳变 /
+			Main scroller: scrollbar-overlay unifies the auto-hiding thin scrollbar;
+			scrollbar-gutter permanently reserves the scrollbar lane — overflow flips
+			as files load or get deleted, and without the reserved lane the container
+			width jitters, shifting the sticky header and list content horizontally -->
+		<div
+			ref="scrollEl"
+			class="px-4 flex-1 overflow-y-auto [scrollbar-gutter:stable] scrollbar-overlay"
+		>
 			<div
 				v-if="loading && files.length === 0"
 				class="text-center text-muted-foreground py-16"
@@ -1006,8 +1020,10 @@ onUnmounted(() => headerRo?.disconnect());
 									variant="outline"
 									:disabled="f.is_recording"
 									@click="openFile(f.path)"
-									>{{ t("recordings.actions.play") }}</Button
 								>
+									<Play class="size-3.5" />
+									<span>{{ t("recordings.actions.play") }}</span>
+								</Button>
 								<Button
 									v-if="moduleOutputs[f.path]?.['contact_sheet']"
 									size="sm"
@@ -1031,15 +1047,20 @@ onUnmounted(() => headerRo?.disconnect());
 										v-if="ppStatus[f.path] === 'running'"
 										class="size-3.5 animate-spin"
 									/>
-									<span v-else>{{ t("recordings.actions.postprocess") }}</span>
+									<template v-else>
+										<Clapperboard class="size-3.5" />
+										<span>{{ t("recordings.actions.postprocess") }}</span>
+									</template>
 								</Button>
 								<Button
 									size="sm"
 									variant="destructive"
 									:disabled="f.is_recording"
 									@click="deleteFile(f)"
-									>{{ t("recordings.actions.delete") }}</Button
 								>
+									<Trash2 class="size-3.5" />
+									<span>{{ t("recordings.actions.delete") }}</span>
+								</Button>
 							</div>
 						</div>
 					</template>

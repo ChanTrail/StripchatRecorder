@@ -196,6 +196,7 @@ const COMMAND_MAP: Record<
 			if (a.sortBy) p.set("sort_by", String(a.sortBy));
 			if (a.offset != null) p.set("offset", String(a.offset));
 			if (a.limit != null) p.set("limit", String(a.limit));
+			if (a.toyOnly) p.set("toy_only", "true");
 			return `/api/sc/models?${p.toString()}`;
 		},
 	},

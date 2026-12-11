@@ -399,6 +399,8 @@ pub struct ScModelsQuery {
 	pub offset: Option<u32>,
 	/// 每页数量 / Page size
 	pub limit: Option<u32>,
+	/// 仅带互动玩具（服务端过滤）/ Toyed streamers only (server-side filter)
+	pub toy_only: Option<bool>,
 }
 
 /// GET /api/sc/models — SC 官方分类浏览列表（供「StripChat」页无限滚动）。
@@ -423,6 +425,7 @@ pub async fn list_sc_models(
 			q.sort_by.as_deref().unwrap_or("stripRanking"),
 			q.offset.unwrap_or(0),
 			q.limit.unwrap_or(40),
+			q.toy_only.unwrap_or(false),
 		)
 		.await
 		.map_err(ApiError::from)?;

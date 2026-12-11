@@ -79,7 +79,11 @@ pub struct Settings {
 	pub api_proxy_url: Option<String>,
 	/// CDN 分片下载代理地址 / CDN segment download proxy URL
 	pub cdn_proxy_url: Option<String>,
-	/// Stripchat 镜像站地址 / Stripchat mirror site URL
+	/// Stripchat 镜像站地址。推荐只填主机名（可带端口）；兼容带协议的完整 URL，
+	/// 显式 http/https 协议在生效时优先于 `sc_mirror_scheme`。
+	/// Stripchat mirror site address. A bare host (optionally with a port) is
+	/// recommended; full URLs with a scheme are also accepted, and an explicit
+	/// http/https scheme wins over `sc_mirror_scheme` when applied.
 	pub sc_mirror_url: Option<String>,
 	/// Stripchat 镜像站协议（"https" 或 "http"，默认 "https"）
 	/// Stripchat mirror site scheme ("https" or "http", default "https")
@@ -90,10 +94,13 @@ pub struct Settings {
 	/// empty = direct connection, no fallback to the global value)
 	#[serde(default)]
 	pub sc_browse_proxy_url: Option<String>,
-	/// StripChat 浏览页专用镜像站（与 `sc_mirror_url` 相互独立；留空 = stripchat.com；
-	/// 协议沿用 `sc_mirror_scheme`）
-	/// Dedicated mirror site for the StripChat browse page (independent from `sc_mirror_url`;
-	/// empty = stripchat.com; scheme follows `sc_mirror_scheme`)
+	/// StripChat 浏览页专用镜像站（与 `sc_mirror_url` 相互独立；留空 = stripchat.com）。
+	/// 前端按完整 URL 保存（`scheme://地址`），其中显式 http/https 协议优先生效；
+	/// 无协议的旧配置回退到 `sc_mirror_scheme`。
+	/// Dedicated mirror site for the StripChat browse page (independent from
+	/// `sc_mirror_url`; empty = stripchat.com). The frontend persists it as a
+	/// full URL (`scheme://address`), whose explicit http/https scheme takes
+	/// precedence; scheme-less legacy values fall back to `sc_mirror_scheme`.
 	#[serde(default)]
 	pub sc_browse_mirror_url: Option<String>,
 	/// 每文件录制时长上限（秒，0 = 不限制）/ Per-file recording duration in seconds (0 = unlimited)

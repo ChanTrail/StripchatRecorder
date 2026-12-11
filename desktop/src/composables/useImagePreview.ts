@@ -92,6 +92,10 @@ export function useImagePreview() {
 			previewScale.value,
 		),
 	);
+	/** 图片是否已完成加载并取得自然尺寸 / Whether the image has loaded and its natural size is known */
+	const isPreviewImageReady = computed(
+		() => previewNaturalSize.value.width > 0 && previewNaturalSize.value.height > 0,
+	);
 	/** 是否正在拖拽 / Whether currently dragging */
 	const isDragging = ref(false);
 
@@ -141,6 +145,47 @@ export function useImagePreview() {
 	function resetPreviewTransform() {
 		previewScale.value = 1;
 		previewTranslate.value = { x: 0, y: 0 };
+	}
+
+	/**
+	 * 按相对图片原始尺寸的绝对百分比设置缩放，并以视口中心为锚点。
+	 *
+	 * 滑块不像滚轮那样拥有有意义的图片内光标锚点，因此以视口中心缩放最符合
+	 * 用户预期；平移量会随缩放比例同步换算并继续受边界约束。
+	 *
+	 * Set an absolute zoom percentage relative to the image's natural size,
+	 * anchored at the viewport center.
+	 *
+	 * Unlike wheel zoom, slider zoom has no meaningful in-image cursor anchor, so
+	 * center anchoring best matches user expectations. Translation is scaled with
+	 * the zoom ratio and remains constrained to the valid panning bounds.
+	 *
+	 * Params：
+	 * - zoomPercent: number —— 目标缩放百分比 / Target zoom percentage
+	 */
+	function setPreviewZoomPercent(zoomPercent: number) {
+		if (!Number.isFinite(zoomPercent)) return;
+		const metrics = getPreviewMetrics();
+		if (!metrics) return;
+		const nextPercent = clamp(zoomPercent, IMAGE_MIN_ZOOM_PERCENT, IMAGE_MAX_ZOOM_PERCENT);
+		const nextScale = calculateTransformScaleForZoomPercent(nextPercent, metrics.fitRatio);
+		const prevScale = previewScale.value;
+		if (prevScale <= 0 || nextScale === prevScale) return;
+
+		// 以视口内容盒中心为锚点，保持该中心处的图片内容位置稳定。
+		// Anchor at the viewport content-box center so the image content at that
+		// center remains stable across the zoom change.
+		const anchorX = metrics.centerX;
+		const anchorY = metrics.centerY;
+		const curCenterX = metrics.centerX + previewTranslate.value.x;
+		const curCenterY = metrics.centerY + previewTranslate.value.y;
+		const localX = (anchorX - curCenterX) / prevScale;
+		const localY = (anchorY - curCenterY) / prevScale;
+		let nextX = anchorX - metrics.centerX - localX * nextScale;
+		let nextY = anchorY - metrics.centerY - localY * nextScale;
+		({ x: nextX, y: nextY } = clampPreviewTranslate(nextX, nextY, nextScale, metrics));
+		previewScale.value = nextScale;
+		previewTranslate.value = { x: nextX, y: nextY };
 	}
 
 	/**
@@ -538,12 +583,14 @@ export function useImagePreview() {
 		previewTitle,
 		previewScale,
 		previewZoomPercent,
+		isPreviewImageReady,
 		previewTranslate,
 		previewViewportRef,
 		previewImageRef,
 		isDragging,
 		viewportSize,
 		resetPreviewTransform,
+		setPreviewZoomPercent,
 		onPreviewImageLoad,
 		onPreviewWheel,
 		onPreviewMousedown,

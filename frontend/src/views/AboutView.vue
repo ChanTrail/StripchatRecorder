@@ -7,7 +7,7 @@
 	非 Docker 环境下触发后端下载 zip、解压替换 exe、自动重启；进度通过 SSE 推送。
 -->
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, nextTick } from "vue";
+import { ref, onMounted, onUnmounted, computed } from "vue";
 import { useI18n } from "vue-i18n";
 import { marked } from "marked";
 import {
@@ -29,7 +29,6 @@ import {
 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { call, on } from "@/lib/api";
-import { useMobileLayout } from "@/composables/useMobileLayout";
 
 const { t } = useI18n();
 
@@ -148,109 +147,18 @@ const changelogVisible = computed(
 	() => changelogExpanded.value && !!updateInfo.value?.release?.release_notes,
 );
 
-/** logo 元素引用，用于展开/收起时的 FLIP 过渡 / logo element ref for the expand/collapse FLIP transition */
-const logoEl = ref<HTMLElement | null>(null);
-const headerEl = ref<HTMLElement | null>(null);
-
 /**
- * 视口宽度是否达到 Tailwind `md` 断点（≥768px）。
- * 桌面端 logo 用 `md:fixed` 锚定视口，需要 <Teleport> 脱离祖先 transform
- * （page/layout 过渡、FLIP）对 fixed 定位包含块的劫持——transform 祖先
- * 存在时 fixed 的包含块变成该祖先而非视口，进入动画期间 logo 错位、
- * 过渡结束后瞬间跳回正确位置。移动端 `md:fixed` 本就不生效，logo 保持
- * 流内布局不传送。
- * Whether the viewport is at least Tailwind's `md` breakpoint (≥768px).
- * On desktop the logo is `md:fixed`-anchored to the viewport and needs a
- * <Teleport> to escape ancestor transforms (page/layout transitions,
- * FLIP) hijacking the fixed containing block — while a transformed
- * ancestor exists, the fixed containing block becomes that ancestor
- * instead of the viewport, so the logo sits misplaced during the enter
- * animation and snaps back the moment the transition ends. On mobile
- * `md:fixed` doesn't apply, so the logo stays in flow unteleported.
+ * 切换更新日志展开态。
+ * 布局为纯流内两栏（左 1/3 logo / 右 2/3 内容），展开收起只改变右栏内容
+ * 高度，卡片内 grid-rows 过渡负责平滑——无需旧版 fixed/grid 布局那套
+ * FLIP 位移补偿。
+ * Toggles the changelog. The layout is plain in-flow two-column (left 1/3 logo,
+ * right 2/3 content); expanding only changes the right column's height and the
+ * card's inner grid-rows transition handles the smoothing — no need for the
+ * FLIP compensation the old fixed/grid layout required.
  */
-const desktopMq = window.matchMedia("(min-width: 768px)");
-const isDesktopViewport = ref(desktopMq.matches);
-function onViewportChange(e: MediaQueryListEvent) {
-	isDesktopViewport.value = e.matches;
-}
-
-/**
- * 滚动区视口左偏移（=侧栏宽）——`--sbx` 供 logo 的 fixed inset 把视口
- * 坐标换算回滚动区坐标。初值必须首帧即对：移动端 UA 无侧栏（0）；桌面端
- * 与 App.vue 同源读 localStorage["sidebar_collapsed"]，展开 w-52=13rem、
- * 折叠 w-14=3.5rem。旧初值 "0px" 会把 logo 首帧画在偏左 ~130px 处，等
- * onMounted 实测 header.left 修正——修正帧前后的绘制差就表现为"logo
- * 从左侧滑入位置"。ResizeObserver 继续跟踪后续变化（侧栏折叠动画、
- * 窗口缩放、字体晚加载）。
- * Scroller's viewport-left offset (= sidebar width) — `--sbx` lets the
- * logo's fixed insets map viewport coords back to scroller coords. The
- * initial value must be correct on the very first frame: mobile UAs have
- * no sidebar (0); desktop reads localStorage["sidebar_collapsed"] from the
- * same key as App.vue — expanded w-52=13rem, collapsed w-14=3.5rem. The old
- * "0px" start painted the logo ~130px left of final until onMounted measured
- * header.left — the frame delta showed as the logo sliding in from the left.
- * The ResizeObserver keeps tracking later changes (sidebar collapse
- * animation, window resizes, late-loading fonts).
- */
-const { isMobile } = useMobileLayout();
-const SIDEBAR_COLLAPSED_KEY = "sidebar_collapsed"; // 与 App.vue SIDEBAR_KEY 一致 / same key as App.vue's SIDEBAR_KEY
-const scrollerX = ref(
-	isMobile.value
-		? "0px"
-		: localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1"
-			? "3.5rem"
-			: "13rem",
-);
-
-/** 跟踪 header/logo 尺寸与位置变化的观察器 / Observer tracking header/logo size & position changes */
-let layoutRO: ResizeObserver | null = null;
-
-/** 主布局 grid 元素引用，用于展开/收起时 FLIP 平滑上下位移 / main layout grid ref for the FLIP-smoothed vertical move on expand/collapse */
-const gridEl = ref<HTMLElement | null>(null);
-
-/**
- * 对元素做 FLIP 位移动画：从旧矩形位置平滑滑向当前位置。
- * FLIP-animates an element from its old rect to the current spot.
- */
-function flipTo(el: HTMLElement | null, first: DOMRect | undefined) {
-	if (!el || !first) return;
-	const last = el.getBoundingClientRect();
-	const dx = first.left - last.left;
-	const dy = first.top - last.top;
-	if (!dx && !dy) return;
-	// FLIP：先应用反向位移，再动画归零 / FLIP: apply the inverse offset, then animate back to identity
-	el.style.transition = "none";
-	el.style.transform = `translate(${dx}px, ${dy}px)`;
-	requestAnimationFrame(() => {
-		el.style.transition = "transform 0.6s ease";
-		el.style.transform = "";
-		el.addEventListener(
-			"transitionend",
-			() => {
-				el.style.transition = "";
-			},
-			{ once: true },
-		);
-	});
-}
-
-/**
- * 切换更新日志展开态：分别记录 logo 与布局 grid 的旧位置，
- * 类切换后对两者 FLIP——logo 两态同位基本不动，grid 把 my-auto↔mb-auto
- * 的垂直瞬移平滑成滑动 / Toggles the changelog: records both the logo's and the
- * layout grid's old rects, then FLIPs each — the logo barely moves (same spot
- * in both states) while the grid's my-auto↔mb-auto vertical snap becomes a
- * smooth slide.
- */
-async function toggleChangelog() {
-	// 侧栏折叠可能已改变滚动区左偏移，FLIP 测量前刷新 / the sidebar may have been toggled — refresh the scroller offset before measuring rects
-	scrollerX.value = `${headerEl.value?.getBoundingClientRect().left ?? 0}px`;
-	const firstLogo = logoEl.value?.getBoundingClientRect();
-	const firstGrid = gridEl.value?.getBoundingClientRect();
+function toggleChangelog() {
 	changelogExpanded.value = !changelogExpanded.value;
-	await nextTick();
-	flipTo(logoEl.value, firstLogo);
-	flipTo(gridEl.value, firstGrid);
 }
 
 /** 将 release_notes Markdown 转为 HTML，供 v-html 渲染 */
@@ -325,14 +233,6 @@ async function startUpdate() {
 let unlistenProgress: (() => void) | null = null;
 
 onMounted(async () => {
-	desktopMq.addEventListener("change", onViewportChange);
-	// 量滚动容器视口左偏移（侧栏宽）——供 logo 的 fixed 定位把 inset 换算回滚动区坐标；ResizeObserver 持续跟踪：侧栏折叠/展开的 200ms 宽度过渡与窗口尺寸变化都会移动 header.left，一次测量不够（--sbx 初值已按侧栏静态布局算对，此处兜底跟踪）/ measure the scroller's viewport-left offset (sidebar width) — lets the logo's fixed positioning map its insets back into scroller coordinates; a ResizeObserver keeps tracking it: the sidebar collapse/expand 200ms width transition and window resizes all move header.left, so one measurement isn't enough (--sbx already starts correct from the sidebar's static layout; this just tracks drift)
-	const measureLayout = () => {
-		scrollerX.value = `${headerEl.value?.getBoundingClientRect().left ?? 0}px`;
-	};
-	measureLayout();
-	layoutRO = new ResizeObserver(measureLayout);
-	if (headerEl.value) layoutRO.observe(headerEl.value);
 	fetchUpdateInfo();
 	fetchContributors();
 	fetchLicense();
@@ -342,76 +242,61 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
-	desktopMq.removeEventListener("change", onViewportChange);
-	layoutRO?.disconnect();
 	unlistenProgress?.();
 });
 </script>
 
 <template>
-	<div class="flex flex-col min-h-full">
-		<header
-			ref="headerEl"
-			class="bg-background sticky top-0 z-20 px-6 border-b shrink-0 pt-6 pb-3"
-		>
+	<div class="flex flex-col min-h-full items-center">
+		<header class="w-full bg-background sticky top-0 z-20 px-6 border-b shrink-0 pt-6 pb-3">
 			<h1 class="text-xl font-bold mb-0.5">{{ t("about.title") }}</h1>
 			<p class="text-sm text-muted-foreground h-5"></p>
 		</header>
 
-		<!-- 容器左缘两态恒定钉在 calc(50%-28rem)（恰等于居中态左缘）——ml/mr-0 无条件生效，收起时不会因 mx-auto 按收缩中宽度居中而左跳；max-width 只驱动右缘。收起时 my-auto 纵向居中；展开时 mb-auto 顶对齐 / The container's left edge is pinned at calc(50%-28rem) in both states (exactly where centering puts it) — ml/mr-0 apply unconditionally so collapsing can't jump left via mx-auto centering a still-shrinking width; max-width drives only the right edge. Collapsed: my-auto centered; expanded: mb-auto top-aligned -->
-		<div
-			class="flex flex-col px-6 py-12 gap-10 mx-auto w-full md:ml-[max(0rem,calc(50%_-_28rem))] md:mr-0 transition-[max-width] duration-700 ease-in-out"
-			:class="changelogVisible ? 'mb-auto md:max-w-[calc(50%_+_28rem)]' : 'my-auto max-w-4xl'"
-		>
-			<!-- 左列 logo 浮动块：md:fixed 相对视口锚定——展开滚动长日志时固定在卡片左侧留白内居中（不随滚动）；--sbx=侧栏宽把视口 inset 换算回滚动区坐标（left=24px 内边距，right=(滚动区宽)/2+卡片左缘差）。桌面端 <Teleport> 到 <body>：fixed 需要视口作包含块，留在过渡子树里会被 page/layout 过渡与 FLIP 的祖先 transform 劫持成相对该祖先定位，进入动画期间错位、结束后瞬间跳回正确位置；移动端 :disabled 关闭传送留在流内自然居顶。grid 的兄弟节点而非子项 / Left-column floating logo: md:fixed anchors to the viewport — it stays centered in the card's left margin while scrolling the expanded changelog; --sbx (sidebar width) remaps the viewport insets into scroller coordinates (left = 24px padding, right = scroller-width/2 + card-left offset). Teleported to <body> on desktop: fixed needs the viewport as its containing block — staying inside the transitioned subtree lets page/layout transition & FLIP ancestor transforms hijack it into ancestor-relative positioning, misplaced during the enter animation then snapping into place; :disabled keeps it in-flow on mobile. A sibling of the grid, not a child -->
-			<Teleport to="body" :disabled="!isDesktopViewport">
-				<div
-					ref="logoEl"
-					class="flex flex-col items-center gap-4 animate-in fade-in duration-150 md:fixed md:left-[calc(var(--sbx)_+_1.5rem)] md:right-[calc((100%_-_var(--sbx))_/_2_+_11rem)] md:top-1/2 md:-translate-y-1/2 md:w-fit md:mx-auto"
-					:style="{ '--sbx': scrollerX }"
-				>
-					<img
-						src="/icon.png"
-						:alt="appName"
-						class="w-24 h-24 rounded-2xl shadow-lg select-none transition-transform duration-300 hover:scale-105"
-					/>
-					<div class="text-center">
-						<h2 class="text-2xl font-bold">{{ appName }}</h2>
-						<p
-							class="text-sm text-muted-foreground mt-1 cursor-default select-none flex items-center justify-center gap-1.5"
-							@click="onVersionTap"
-						>
-							{{ t("about.version") }} {{ versionParts.base }}
-							<span
-								v-if="versionParts.suffix"
-								class="px-1.5 py-px rounded-md text-[10px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30"
-								>{{ versionParts.suffix }}</span
-							>
-						</p>
-						<p class="text-xs text-muted-foreground mt-0.5">
-							{{ t("about.copyright") }} © {{ currentYear }} ChanTrail
-						</p>
-						<!-- 测试模式激活时显示 / Shown when test mode is active -->
-						<button
-							v-if="forceShowUpdate"
-							class="mt-2 text-xs px-2 py-0.5 rounded border border-dashed border-green-500 text-green-600 dark:text-green-400"
-							@click="forceShowUpdate = false"
-						>
-							✓ force update · click to disable
-						</button>
-					</div>
-				</div>
-			</Teleport>
-
-			<!-- 布局：左列 14rem 定宽轨占位（logo md:fixed 浮动出流、位置两态一致；轨道用编译期常量——旧实现把 mount 后实测的 logo 宽写回 --lw，轨道首帧后变化导致右列卡片水平移动）+ 右列卡片轨 minmax(0,52rem)——两态同一轨道列表不瞬切，卡片宽完全随容器 max-width 连续收放，配合左缘钉死实现纯向右/向下生长。grid 元素经 FLIP 平滑上下位移 / Layout: a constant 14rem track holds the left column (the logo floats out of flow via md:fixed at the same spot in both states; the track is a compile-time constant — the old code wrote the measured logo width back to --lw after mount, shifting the card column horizontally in a later frame) + a minmax(0,52rem) card track — one track list in both states, no instant switch; the card width scales continuously with the container's max-width, and with the pinned left edge the growth is purely rightward/downward. The grid itself is FLIP-animated for vertical moves -->
+		<!-- 主体两栏版心：w-4/5 居中于页面（根容器 items-center），内部左 1/4 logo / 右侧内容。桌面端两栏均为 sticky 自撑高栏——内容不足一屏时各自垂直居中、不随滚动；展开更新日志后右栏被内容撑高、min-h 不再约束，长内容可正常滚动阅读而 logo 保持视口内居中。移动端纵向堆叠 logo 居顶。sticky 的 top/min-height 扣除 header 实测高（标题 text-xl 28px + mb-0.5 2px + 占位行 h-5 20px + pt-6 24px + pb-3 12px + border 1px ≈ 87px）/ Two-column body centered as a measure: w-4/5 centered on the page (via the root containers items-center), with a 1/4 logo pane on the left and content on the right. On desktop both columns are sticky full-height panes — sub-viewport content centers vertically in each and does not scroll; once the expanded changelog stretches the right column beyond min-h, the long content scrolls normally while the logo stays centered in the viewport. On mobile everything stacks with the logo on top. The sticky top/min-height subtracts the headers measured height (28px title + 2px margin + 20px placeholder line + 24px pt + 12px pb + 1px border ≈ 87px) -->
+		<div class="w-4/5 flex flex-col md:flex-row flex-1">
+			<!-- 左栏：logo 区占主体 1/4 宽，图标+标题+版本在其中居中；内容恒定矮小故用固定高 md:h / Left column: the logo pane takes 1/4 of the body width with the icon, title and version centered inside; its content is constantly short, hence the fixed md:h -->
 			<div
-				ref="gridEl"
-				class="grid grid-cols-1 gap-x-8 gap-y-4 items-start w-full md:grid-cols-[14rem_minmax(0,52rem)]"
+				class="md:w-1/4 shrink-0 flex flex-col items-center justify-center gap-4 px-6 py-12 md:self-start md:sticky md:top-[87px] md:h-[calc(100svh-87px)]"
 			>
-				<!-- ── 右下：链接（左锚定：展开时左缘不动、宽度随 1fr 轨道向右涨到 52rem；收起时轨道本身 40rem 为空操作）── -->
-				<div
-					class="flex flex-col gap-2 order-3 md:col-start-2 md:row-start-2 md:w-full md:max-w-[52rem] md:justify-self-start"
-				>
+				<img
+					src="/icon.png"
+					:alt="appName"
+					class="w-24 h-24 rounded-2xl shadow-lg select-none transition-transform duration-300 hover:scale-105"
+				/>
+				<div class="text-center">
+					<h2 class="text-2xl font-bold">{{ appName }}</h2>
+					<p
+						class="text-sm text-muted-foreground mt-1 cursor-default select-none flex items-center justify-center gap-1.5"
+						@click="onVersionTap"
+					>
+						{{ t("about.version") }} {{ versionParts.base }}
+						<span
+							v-if="versionParts.suffix"
+							class="px-1.5 py-px rounded-md text-[10px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30"
+							>{{ versionParts.suffix }}</span
+						>
+					</p>
+					<p class="text-xs text-muted-foreground mt-0.5">
+						{{ t("about.copyright") }} © {{ currentYear }} ChanTrail
+					</p>
+					<!-- 测试模式激活时显示 / Shown when test mode is active -->
+					<button
+						v-if="forceShowUpdate"
+						class="mt-2 text-xs px-2 py-0.5 rounded border border-dashed border-green-500 text-green-600 dark:text-green-400"
+						@click="forceShowUpdate = false"
+					>
+						✓ force update · click to disable
+					</button>
+				</div>
+			</div>
+
+			<!-- 右栏：版本更新区+链接区。与左栏同款 sticky 居中——收起态（不足一屏）视觉等同固定高居中、左右对称不随滚动；md:min-h 而非 md:h 是刻意的工程修正：展开更新日志后内容远超一屏，固定高会把溢出部分锁死在视口外永远无法滚动阅读，min-h 则让容器被内容撑开、长内容正常滚动 / Right column: updates and links sections. Same sticky centering as the logo pane — in the collapsed state (sub-viewport) it visually equals fixed-height centering, symmetric with the logo and scroll-free; md:min-h instead of md:h is a deliberate engineering fix: with the changelog expanded the content far exceeds one screen, and a fixed height would lock the overflow outside the viewport with no way to scroll to it, while min-h lets the container stretch so long content scrolls normally -->
+			<div
+				class="w-full flex flex-col items-center justify-center gap-4 px-6 py-12 md:self-start md:sticky md:top-[87px] md:min-h-[calc(100svh-87px)]"
+			>
+				<!-- ── 链接区：视觉排在版本更新之后 / Links section — visually ordered after the updates section ── -->
+				<div class="flex flex-col gap-2 order-2 w-full max-w-[52rem] mx-auto">
 					<p
 						class="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-1"
 					>
@@ -529,10 +414,8 @@ onUnmounted(() => {
 					</a>
 				</div>
 
-				<!-- ── 右上：更新（左锚定：展开时左缘不动、宽度随 1fr 轨道向右涨到 52rem）── -->
-				<div
-					class="flex flex-col gap-2 order-2 md:col-start-2 md:row-start-1 md:w-full md:max-w-[52rem] md:justify-self-start"
-				>
+				<!-- ── 版本更新区：视觉排在首位 / Updates section — visually ordered first ── -->
+				<div class="flex flex-col gap-2 order-1 w-full max-w-[52rem] mx-auto">
 					<p
 						class="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-1"
 					>

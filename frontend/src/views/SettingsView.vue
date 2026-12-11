@@ -122,40 +122,19 @@ async function setLocale(lang: string) {
 	}
 }
 
-/** 表单响应式数据（与 store.settings 保持同步）/ Reactive form data (synced with store.settings) */
-const form = reactive<Settings>({
-	output_dir: "",
-	poll_interval_secs: 30,
-	auto_record: true,
-	api_proxy_url: null,
-	cdn_proxy_url: null,
-	sc_mirror_url: null,
-	sc_mirror_scheme: "https",
-	sc_browse_proxy_url: null,
-	sc_browse_mirror_url: null,
-	max_recording_duration_secs: 0,
-	preferred_resolution: 0,
-	resolution_preference: "lower" as "lower" | "higher",
-	preferred_codec: "",
-	player_path: "",
-	max_tmp_dir_gb: 50,
-	language: "zh-CN",
-	mouflon_sync_url: null,
-	mouflon_sync_token: null,
-	community_proxy_url: null,
-	community_mirror_url: null,
-	community_terms_accepted: false,
-	setup_done: true,
-	max_pp_concurrent: 0,
-	check_prerelease: false,
-	ffmpeg_auto_update: true,
-	ffmpeg_preference: null,
-	cgf_proxy_url: null,
-	ech_enabled: false,
-	// 无密码模式旗标（保存时原样回传，不在本表单中直接修改）/
-	// no-password flag (round-tripped on save; not edited in this form)
-	admin_password_disabled: false,
-});
+/** 表单响应式数据（与 store.settings 保持同步）。
+ *  初始值直接展开 store 当前设置：已加载过（SPA 内再次进入本页）时首帧
+ *  即是真实值，不会先以硬编码默认值绘制再跳变（如开关从开跳到关）；
+ *  未加载时等同于原硬编码默认值（store 初始对象），且此时模板门控
+ *  （!store.loaded）保证表单根本不渲染 /
+ * Reactive form data (synced with store.settings). Initial values spread
+ * directly from the store's current settings: when they were already loaded
+ * (re-entering this page within the SPA) the very first frame carries real
+ * values instead of painting hardcoded defaults that then visibly flip (e.g.
+ * a switch jumping from on to off); when unloaded this is equivalent to the
+ * old hardcoded defaults (the store's initial object), and the template gate
+ * (!store.loaded) keeps the form unrendered in that state anyway */
+const form = reactive<Settings>({ ...store.settings });
 
 // 保存各代理字段的原始值，用于检测是否有实际变更
 // Store original values for proxy fields to detect actual changes
@@ -177,7 +156,34 @@ const unlisteners: (() => void)[] = [];
 
 onMounted(async () => {
 	await store.initListeners();
-	await Promise.all([store.fetchSettings(), systemStore.fetchSystemInfo()]);
+	// 系统信息探测改非阻塞：其结果只喂并发上限等辅助展示且自身响应式，
+	// 若与 fetchSettings 一起 await，它的网络往返会在 loading=false 与
+	// Object.assign 之间撑开宏任务间隙——浏览器得以先以默认值绘制表单，
+	// 再在赋值后跳变（开关肉眼可见地从开跳到关）/
+	// System-info probing is now non-blocking: its result only feeds auxiliary
+	// displays like the concurrency cap and is itself reactive. Awaiting it
+	// together with fetchSettings would stretch a macrotask gap between
+	// loading=false and Object.assign — letting the browser paint the form
+	// with default values first, then flip (a switch visibly jumping from on
+	// to off)
+	void systemStore.fetchSystemInfo();
+	// 拉取失败时：从未成功加载过则停在加载态并提示——绝不能以默认值渲染
+	// 表单，否则用户一次保存就会把真实配置覆盖成默认值；若已有上次成功
+	// 加载的真实值（SPA 内再次进入），则降格为后台刷新失败，表单继续可用 /
+	// On fetch failure: if nothing was ever loaded, stay in the loading state
+	// and toast — rendering the form with default values is never acceptable,
+	// because a single save would overwrite the real configuration with those
+	// defaults; if a previous successful load exists (re-entering within the
+	// SPA), degrade to a background-refresh failure and keep the form usable
+	try {
+		await store.fetchSettings();
+	} catch (e) {
+		toast(t("settings.loadFailed") + ": " + String(e), "error");
+		if (!store.loaded) return;
+	}
+	// 紧跟 fetch 完成后同步表单，不给浏览器留出以默认值绘制的间隙 /
+	// Populate the form immediately after the fetch completes, leaving no gap
+	// for the browser to paint default values
 	Object.assign(form, store.settings);
 	originalOutputDir.value = form.output_dir;
 	originalApiProxy.value = form.api_proxy_url;
@@ -813,11 +819,14 @@ function scrollToSection(key: SectionKey) {
 	sectionRefs.value[key]?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-// 初始化后启动 observer / Start observer after initialization
+// 初始化后启动 observer（门控改用 store.loaded——表单在首次加载完成前
+// 不渲染，observer 同节奏初始化）/ Start observer after initialization (the
+// gate now uses store.loaded — the form doesn't render before the first load
+// completes, and the observer initializes in the same rhythm)
 watch(
-	() => store.loading,
-	(loading) => {
-		if (!loading) nextTick(initSectionObserver);
+	() => store.loaded,
+	(loaded) => {
+		if (loaded) nextTick(initSectionObserver);
 	},
 	{ immediate: true },
 );
@@ -996,7 +1005,13 @@ async function submitSetPassword() {
 		<!-- 左右两栏布局：左侧设置名+描述，右侧控件（移动端 UA 下上下堆叠）/
 			Two-column layout: name+description left, control right (stacks on mobile UA) -->
 		<div class="flex flex-col gap-5 px-6 pt-5 pb-6">
-			<div v-if="store.loading" class="text-muted-foreground">
+			<!-- 门控用 loaded 而非 loading：首次成功加载前表单一律不渲染，
+				根除「先以默认值绘出、真实值到达后跳变」的窗口；已加载后的
+				后台刷新不再打断表单交互 / Gate on loaded rather than loading:
+				the form never renders before the first successful fetch,
+				eradicating the "painted with defaults, then flipped" window;
+				later background refreshes no longer interrupt form interaction -->
+			<div v-if="!store.loaded" class="text-muted-foreground">
 				{{ t("settings.loading") }}
 			</div>
 
@@ -1087,6 +1102,25 @@ async function submitSetPassword() {
 								<FolderOpen class="size-4" />
 							</Button>
 						</div>
+					</div>
+
+					<div class="flex items-center justify-between gap-4">
+						<div class="flex min-w-0 flex-col gap-0.5">
+							<Label for="auto-record-default" class="cursor-pointer">
+								{{ t("settings.autoRecordDefault.label") }}
+							</Label>
+							<p class="text-xs text-muted-foreground">
+								{{ t("settings.autoRecordDefault.hint") }}
+							</p>
+						</div>
+						<!-- 自动保存已由监听 form.auto_record 的统一 watcher 承担 /
+						     Auto-save is handled by the shared watcher already covering form.auto_record -->
+						<Switch
+							id="auto-record-default"
+							class="shrink-0"
+							:model-value="form.auto_record"
+							@update:model-value="(v) => (form.auto_record = !!v)"
+						/>
 					</div>
 
 					<div class="flex items-center justify-between gap-4">

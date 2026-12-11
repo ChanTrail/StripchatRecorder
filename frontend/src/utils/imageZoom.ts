@@ -12,6 +12,12 @@ export const IMAGE_ZOOM_STEP_PERCENT = 5;
 export const IMAGE_MIN_ZOOM_PERCENT = 5;
 /** 最大缩放百分比 / Maximum zoom percentage */
 export const IMAGE_MAX_ZOOM_PERCENT = 1000;
+/** 缩放滑块最小位置（对数映射域）/ Minimum zoom-slider position (logarithmic mapping domain) */
+export const IMAGE_ZOOM_SLIDER_MIN_POSITION = 0;
+/** 缩放滑块最大位置（对数映射域）/ Maximum zoom-slider position (logarithmic mapping domain) */
+export const IMAGE_ZOOM_SLIDER_MAX_POSITION = 1000;
+/** 缩放滑块步进位置；10 个位置约等于视觉轨道上的 1% / Zoom-slider position step; ten positions are about 1% of the visual track */
+export const IMAGE_ZOOM_SLIDER_STEP_POSITION = 10;
 
 /**
  * 计算图片当前相对原始像素尺寸的缩放百分比。
@@ -93,6 +99,121 @@ export function calculateSteppedImageZoomPercent(
 	const safeCurrent = Number.isFinite(currentPercent) ? Math.round(currentPercent) : 100;
 	const step = direction >= 0 ? IMAGE_ZOOM_STEP_PERCENT : -IMAGE_ZOOM_STEP_PERCENT;
 	return Math.min(IMAGE_MAX_ZOOM_PERCENT, Math.max(IMAGE_MIN_ZOOM_PERCENT, safeCurrent + step));
+}
+
+/**
+ * 解析用户在缩放倍率输入框中输入的百分比。
+ *
+ * 允许输入整数、小数以及末尾可选的 `%`；解析结果会四舍五入为整数，并限制在
+ * 图片查看器支持的缩放范围内。超出范围的输入按边界收敛，避免用户输入 0 或
+ * 极大数字后产生不可恢复的变换状态。
+ *
+ * Parse a percentage typed into the zoom-percentage input.
+ *
+ * Integers, decimals, and an optional trailing `%` are accepted. The result is
+ * rounded to an integer and clamped to the zoom range supported by the image
+ * viewer. Out-of-range input is clamped instead of rejected so typing 0 or a very
+ * large number cannot create an unrecoverable transform state.
+ *
+ * Params：
+ * - input: string —— 用户原始输入 / Raw user input
+ *
+ * @returns 解析并限制范围后的整数百分比；输入不是数字时为 null / Parsed clamped integer percentage, or null when the input is not numeric
+ */
+export function parseImageZoomPercentInput(input: string): number | null {
+	if (typeof input !== "string") return null;
+	const match = /^\s*(\d+(?:\.\d+)?|\.\d+)\s*%?\s*$/.exec(input);
+	if (!match) return null;
+	const numericValue = Number(match[1]);
+	if (!Number.isFinite(numericValue)) return null;
+	const roundedValue = Math.round(numericValue);
+	return Math.min(IMAGE_MAX_ZOOM_PERCENT, Math.max(IMAGE_MIN_ZOOM_PERCENT, roundedValue));
+}
+
+/**
+ * 将缩放百分比映射为对数滑块位置。
+ *
+ * 缩放感知本身是倍率型的：从 10% 到 20% 与从 100% 到 200% 都是“放大一倍”。
+ * 因此滑块使用对数映射，避免 5%–1000% 的宽范围在线性轨道上把常用倍率挤到最左端。
+ *
+ * Map a zoom percentage to a logarithmic slider position.
+ *
+ * Zoom perception is multiplicative: 10% to 20% and 100% to 200% are both one
+ * doubling. A logarithmic mapping prevents the wide 5%–1000% range from squeezing
+ * commonly used ratios into the far left of a linear track.
+ *
+ * Params：
+ * - zoomPercent: number —— 相对图片原始尺寸的缩放百分比 / Zoom percentage relative to natural image size
+ *
+ * @returns 限制在滑块位置域内的整数位置 / Integer position clamped to the slider position domain
+ */
+export function calculateZoomSliderPosition(zoomPercent: number): number {
+	if (!Number.isFinite(zoomPercent)) return IMAGE_ZOOM_SLIDER_MIN_POSITION;
+	const clampedZoom = Math.min(
+		IMAGE_MAX_ZOOM_PERCENT,
+		Math.max(IMAGE_MIN_ZOOM_PERCENT, zoomPercent),
+	);
+	const zoomRatio = IMAGE_MAX_ZOOM_PERCENT / IMAGE_MIN_ZOOM_PERCENT;
+	const logarithmicRatio = Math.log(clampedZoom / IMAGE_MIN_ZOOM_PERCENT) / Math.log(zoomRatio);
+	const positionRange = IMAGE_ZOOM_SLIDER_MAX_POSITION - IMAGE_ZOOM_SLIDER_MIN_POSITION;
+	const position = IMAGE_ZOOM_SLIDER_MIN_POSITION + logarithmicRatio * positionRange;
+	return Math.min(
+		IMAGE_ZOOM_SLIDER_MAX_POSITION,
+		Math.max(IMAGE_ZOOM_SLIDER_MIN_POSITION, Math.round(position)),
+	);
+}
+
+/**
+ * 将对数滑块位置映射回整数缩放百分比。
+ * Map a logarithmic slider position back to an integer zoom percentage.
+ *
+ * Params：
+ * - position: number —— 滑块位置域内的位置 / Position inside the slider position domain
+ * - currentZoomPercent: number | undefined —— 可选当前百分比，用于避免低倍率端四舍五入后方向性移动被吞掉 / Optional current percentage used to prevent directional movement from being swallowed by rounding at the low-zoom end
+ *
+ * @returns 限制在缩放范围内并四舍五入后的百分比 / Rounded percentage clamped to the zoom range
+ */
+export function calculateZoomPercentForSliderPosition(
+	position: number,
+	currentZoomPercent?: number,
+): number {
+	if (!Number.isFinite(position)) return IMAGE_MIN_ZOOM_PERCENT;
+	const clampedPosition = Math.min(
+		IMAGE_ZOOM_SLIDER_MAX_POSITION,
+		Math.max(IMAGE_ZOOM_SLIDER_MIN_POSITION, position),
+	);
+	const positionRange = IMAGE_ZOOM_SLIDER_MAX_POSITION - IMAGE_ZOOM_SLIDER_MIN_POSITION;
+	const normalizedPosition = (clampedPosition - IMAGE_ZOOM_SLIDER_MIN_POSITION) / positionRange;
+	const zoomRatio = IMAGE_MAX_ZOOM_PERCENT / IMAGE_MIN_ZOOM_PERCENT;
+	const zoomPercent = IMAGE_MIN_ZOOM_PERCENT * Math.pow(zoomRatio, normalizedPosition);
+	const roundedZoom = Math.min(
+		IMAGE_MAX_ZOOM_PERCENT,
+		Math.max(IMAGE_MIN_ZOOM_PERCENT, Math.round(zoomPercent)),
+	);
+	if (typeof currentZoomPercent !== "number" || !Number.isFinite(currentZoomPercent)) {
+		return roundedZoom;
+	}
+
+	// 对数滑块在低倍率端的一个键盘步进不足 0.5 个百分点（如 5% → 约 5.27%），
+	// 直接四舍五入会得到原值，导致 ArrowRight/ArrowLeft 看似失效。这里只在位置
+	// 确实发生方向性变化、且四舍五入没有体现该方向时补偿 1 个百分点。
+	// One keyboard step at the low end of the logarithmic slider is smaller than
+	// 0.5 percentage point (for example 5% → about 5.27%), so plain rounding returns
+	// the original value and ArrowRight/ArrowLeft appears dead. Compensate by one
+	// percentage point only when the position really moved in a direction that the
+	// rounded result failed to represent.
+	const currentZoom = Math.min(
+		IMAGE_MAX_ZOOM_PERCENT,
+		Math.max(IMAGE_MIN_ZOOM_PERCENT, Math.round(currentZoomPercent)),
+	);
+	const currentPosition = calculateZoomSliderPosition(currentZoom);
+	if (clampedPosition > currentPosition && roundedZoom <= currentZoom) {
+		return Math.min(IMAGE_MAX_ZOOM_PERCENT, currentZoom + 1);
+	}
+	if (clampedPosition < currentPosition && roundedZoom >= currentZoom) {
+		return Math.max(IMAGE_MIN_ZOOM_PERCENT, currentZoom - 1);
+	}
+	return roundedZoom;
 }
 
 /**

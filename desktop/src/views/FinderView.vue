@@ -9,7 +9,7 @@
 import { ref, reactive, onMounted } from "vue";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { ImageIcon, Loader2, Search, X } from "@lucide/vue";
+import { ImageIcon, Loader2, ScanFace, Search, X } from "@lucide/vue";
 import ImagePreviewDialog from "@/components/ImagePreviewDialog.vue";
 import { useNotify } from "@/composables/useNotify";
 import { useStreamersStore } from "@/stores/streamers";
@@ -478,8 +478,15 @@ function forwardToNameSearch(model: string) {
 
 <template>
 	<div class="flex flex-col gap-5 px-6 pt-6 pb-6" @paste.capture="onPaste">
-		<!-- 固定页头区：标题+页签随滚动钉在顶部 / Pinned header zone: title + tabs stick while content scrolls -->
-		<div class="bg-background sticky top-0 z-20 -mx-6 flex flex-col gap-5 px-6">
+		<!-- 固定页头区：标题+页签随滚动钉在顶部。-mx-6/-mt-6 负 margin 把容器
+			拉到根容器 padding 边缘（初始视觉不变），px-6/pt-6 恢复内间距——
+			粘顶时 bg-background 覆盖到视口四边，标题保留 pt-6 呼吸位而非贴顶 /
+			Pinned header zone: title + tabs stick while content scrolls. The -mx-6/-mt-6
+			negative margins stretch the container over the root padding (initial look
+			unchanged) while px-6/pt-6 restore inner spacing — when stuck, bg-background
+			reaches the viewport edges and the title keeps its pt-6 breathing room
+			instead of jamming against the top -->
+		<div class="bg-background sticky top-0 z-20 -mx-6 -mt-6 flex flex-col gap-5 px-6 pt-6">
 			<!-- Header -->
 			<header>
 				<h1 class="text-xl font-bold mb-0.5">{{ t("finder.title") }}</h1>
@@ -578,11 +585,11 @@ function forwardToNameSearch(model: string) {
 					class="flex-1"
 					@click="doFaceSearch"
 				>
-					<span v-if="faceLoading" class="flex items-center gap-2">
-						<Loader2 class="w-4 h-4 animate-spin" />
-						{{ t("finder.face.searching") }}
-					</span>
-					<span v-else>{{ t("finder.face.search") }}</span>
+					<Loader2 v-if="faceLoading" class="size-4 animate-spin" />
+					<ScanFace v-else class="size-4" />
+					<span>{{
+						faceLoading ? t("finder.face.searching") : t("finder.face.search")
+					}}</span>
 				</Button>
 			</div>
 

@@ -530,19 +530,30 @@ onUnmounted(() => {
 
 <template>
 	<div class="flex flex-col gap-5 px-6 pt-6 pb-6">
-		<header>
-			<h1 class="text-xl font-bold mb-0.5">{{ t("statusPage.title") }}</h1>
-			<p class="text-sm text-muted-foreground">
-				{{ t("statusPage.subtitle") }}
-				<span
-					v-if="running && lastRunAt"
-					class="ml-2 text-xs opacity-70 inline-flex items-center gap-1"
-				>
-					<Activity class="size-3 animate-pulse text-green-400" />
-					{{ t("statusPage.live") }}
-				</span>
-			</p>
-		</header>
+		<!-- 固定页头区：与 FinderView 同款——-mx-6/-mt-6 负 margin 把容器拉到根容器
+			padding 边缘（初始视觉不变），px-6/pt-6 恢复内间距；粘顶时 bg-background
+			覆盖到视口四边遮罩滑过的卡片，标题保留呼吸位，pb-3 + border-b 与 AboutView
+			纯标题页的分隔样式一致 /
+			Pinned header zone, same pattern as FinderView — -mx-6/-mt-6 negative margins
+			stretch the container over the root padding (initial look unchanged) while
+			px-6/pt-6 restore inner spacing; when stuck, bg-background reaches the viewport
+			edges masking cards scrolling underneath, the title keeps breathing room, and
+			pb-3 + border-b match AboutView's plain-title separator -->
+		<div class="bg-background sticky top-0 z-20 -mx-6 -mt-6 px-6 pt-6 pb-3 border-b">
+			<header>
+				<h1 class="text-xl font-bold mb-0.5">{{ t("statusPage.title") }}</h1>
+				<p class="text-sm text-muted-foreground">
+					{{ t("statusPage.subtitle") }}
+					<span
+						v-if="running && lastRunAt"
+						class="ml-2 text-xs opacity-70 inline-flex items-center gap-1"
+					>
+						<Activity class="size-3 animate-pulse text-green-400" />
+						{{ t("statusPage.live") }}
+					</span>
+				</p>
+			</header>
+		</div>
 
 		<!-- 分组 / Groups -->
 		<template v-for="g in groups" :key="g.id">

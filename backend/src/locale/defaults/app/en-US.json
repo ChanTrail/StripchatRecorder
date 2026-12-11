@@ -171,7 +171,10 @@
 		"openDir": "Open Folder",
 		"loading": "Loading...",
 		"empty": "No recordings",
-		"resetZoom": "{pct}% · Reset",
+		"resetZoom": "Reset zoom",
+		"zoomControl": "Zoom control",
+		"zoomSlider": "Zoom slider",
+		"zoomPercentInput": "Enter zoom percentage",
 		"table": {
 			"filename": "Filename",
 			"size": "Size",
@@ -412,6 +415,7 @@
 	"settings": {
 		"title": "Settings",
 		"loading": "Loading...",
+		"loadFailed": "Failed to load settings",
 		"saved": "Settings saved",
 		"saving": "Saving…",
 		"saveFailed": "Auto-save failed",
@@ -437,6 +441,10 @@
 			"changeTitle": "Change Segment Stream Output Directory",
 			"changeMessage": "Change segment stream output directory to:\n{dir}\n\nThis change will take effect on the next recording.",
 			"changeConfirm": "Confirm"
+		},
+		"autoRecordDefault": {
+			"label": "Auto-record by default for new streamers",
+			"hint": "When enabled, newly added streamers start with automatic recording on; when off, it must be enabled manually from the streamer card. Only affects streamers added afterwards — existing streamers are unchanged."
 		},
 		"maxPpConcurrent": {
 			"label": "Maximum Concurrent Post-processing",
@@ -828,6 +836,7 @@
 		"empty": "No streamers in this category",
 		"error": "Failed to load: {message}",
 		"toy": "Interactive toy",
+		"toyOnly": "Interactive toys only",
 		"play": "Play the relay stream in the system player",
 		"playFailed": "Failed to launch the player: {message}",
 		"noPlayer": "No usable player found — install VLC, mpv or PotPlayer",

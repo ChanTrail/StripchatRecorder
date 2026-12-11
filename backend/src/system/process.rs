@@ -128,27 +128,36 @@ pub struct ProcessUsageSnapshot {
 	pub processes: Vec<ProcessUsageEntry>,
 }
 
+/// 全零空快照——采集不可用时（join 失败、sysinfo 初始化失败）的统一降级产物。/
+/// All-zero empty snapshot — the uniform degradation product when collection is
+/// unavailable (join failure, sysinfo init failure).
+fn empty_snapshot() -> ProcessUsageSnapshot {
+	ProcessUsageSnapshot {
+		self_pid: std::process::id(),
+		cpu_count: 0,
+		sample_ms: 0,
+		collected_at: now_unix_ms(),
+		total_cpu_pct: 0.0,
+		total_mem_bytes: 0,
+		total_disk_read_bps: 0,
+		total_disk_write_bps: 0,
+		total_gpu_pct: None,
+		total_gpu_mem_bytes: None,
+		net_rx_bps: 0,
+		net_tx_bps: 0,
+		processes: Vec::new(),
+	}
+}
+
 /// 采集一次进程树资源快照（异步包装，内部 spawn_blocking）。
 /// Collect one process-tree usage snapshot (async wrapper around spawn_blocking).
 pub async fn collect_process_usage() -> ProcessUsageSnapshot {
 	tokio::task::spawn_blocking(collect_process_usage_blocking)
 		.await
-		.unwrap_or_else(|_| ProcessUsageSnapshot {
+		.unwrap_or_else(|_| {
 			// join 失败（运行时关闭中）时返回空快照而非 panic /
 			// Join failure (runtime shutting down): return an empty snapshot instead of panicking
-			self_pid: std::process::id(),
-			cpu_count: 0,
-			sample_ms: 0,
-			collected_at: now_unix_ms(),
-			total_cpu_pct: 0.0,
-			total_mem_bytes: 0,
-			total_disk_read_bps: 0,
-			total_disk_write_bps: 0,
-			total_gpu_pct: None,
-			total_gpu_mem_bytes: None,
-			net_rx_bps: 0,
-			net_tx_bps: 0,
-			processes: Vec::new(),
+			empty_snapshot()
 		})
 }
 
@@ -162,10 +171,25 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 		.with_exe(UpdateKind::OnlyIfNotSet)
 		.with_cmd(UpdateKind::OnlyIfNotSet);
 
-	let mut sys = System::new();
-	// 网络为整机级差分计数器，与进程窗口共用同一采样周期 /
-	// Networks are machine-wide differential counters sharing the same window
-	let mut networks = Networks::new_with_refreshed_list();
+	// sysinfo 0.40 起构造器可失败（Result）——进程快照是尽力而为的探针，
+	// 初始化失败降级为空快照而不是中断接口。/ Since sysinfo 0.40 the
+	// constructors are fallible (Result) — the process snapshot is a
+	// best-effort probe, so init failure degrades to an empty snapshot
+	// rather than breaking the endpoint.
+	let mut sys = match System::new() {
+		Ok(sys) => sys,
+		Err(e) => {
+			tracing::warn!("sysinfo System init failed, returning empty snapshot: {e}");
+			return empty_snapshot();
+		}
+	};
+	// 网络为整机级差分计数器，与进程窗口共用同一采样周期；构造失败时跳过
+	// 网络速率（保持 0），不影响进程树采集。/ Networks are machine-wide
+	// differential counters sharing the same window; on construction failure
+	// network rates are skipped (stay 0) without affecting process collection.
+	let mut networks = Networks::new_with_refreshed_list()
+		.map_err(|e| tracing::warn!("sysinfo Networks init failed, network rates skipped: {e}"))
+		.ok();
 	// GPU 采样器（Windows PDH / Linux fdinfo；不支持的平台为 no-op）/
 	// GPU sampler (Windows PDH / Linux fdinfo; no-op where unsupported)
 	let mut gpu = GpuSampler::new();
@@ -179,7 +203,9 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 	// 第二次刷新：差分指标基于窗口得到 /
 	// Second refresh: differential metrics now cover the window
 	sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
-	networks.refresh(true);
+	if let Some(n) = networks.as_mut() {
+		n.refresh(true);
+	}
 	let gpu_map = gpu.finish();
 	let window_secs = t0.elapsed().as_secs_f64().max(f64::EPSILON);
 
@@ -270,13 +296,19 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 	// Windows "*Loopback*")
 	let mut net_rx_bps = 0f64;
 	let mut net_tx_bps = 0f64;
-	for (name, data) in networks.iter() {
-		let lname = name.to_lowercase();
-		if lname == "lo" || lname.starts_with("lo0") || lname.contains("loopback") {
-			continue;
+	if let Some(n) = &networks {
+		for (name, data) in n.iter() {
+			// sysinfo 0.40 起接口名为 OsString，回环判定对乱码字节不敏感，
+			// lossy 转换足够 / Interface names are OsString since sysinfo
+			// 0.40; loopback detection is insensitive to garbled bytes, so a
+			// lossy conversion suffices
+			let lname = name.to_string_lossy().to_lowercase();
+			if lname == "lo" || lname.starts_with("lo0") || lname.contains("loopback") {
+				continue;
+			}
+			net_rx_bps += data.received() as f64;
+			net_tx_bps += data.transmitted() as f64;
 		}
-		net_rx_bps += data.received() as f64;
-		net_tx_bps += data.transmitted() as f64;
 	}
 	ProcessUsageSnapshot {
 		self_pid: self_pid.as_u32(),

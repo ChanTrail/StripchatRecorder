@@ -44,8 +44,12 @@ import {
 } from "@lucide/vue";
 import { useI18n } from "vue-i18n";
 import { formatSize, formatDuration } from "@/utils/format";
+import { useScrollbar } from "@/composables/useScrollbar";
 
 const { t } = useI18n();
+/** 进程表滚动容器引用（隐藏式滚动条）/ Process table scroll container ref (overlay scrollbar) */
+const tableScrollEl = ref<HTMLElement | null>(null);
+useScrollbar(tableScrollEl);
 
 /** 轮询间隔（后端单次采集 ~450ms，此处为响应后的停顿）/
  * Poll interval (backend collection ~450 ms; this is the pause AFTER a response) */
@@ -365,7 +369,12 @@ onUnmounted(() => {
 		<!-- 进程表（独立滚动区，表头吸附）/
 		     Process table (own scroll region, sticky header) -->
 		<Card class="flex-1 min-h-0 overflow-hidden py-0">
-			<div class="h-full overflow-y-auto">
+			<!-- 进程表滚动区：scrollbar-overlay 统一隐藏式细滚动条；内嵌表格区不加
+				gutter（恒占宽度不值，且溢出状态随进程数相对稳定）/
+				Process table scroll region: scrollbar-overlay unifies the auto-hiding
+				thin scrollbar; no gutter in the embedded table region (permanent width
+				loss not worth it; overflow state is stable with process count) -->
+			<div ref="tableScrollEl" class="h-full overflow-y-auto scrollbar-overlay">
 				<Table>
 					<TableHeader class="sticky top-0 z-10">
 						<TableRow class="bg-card hover:bg-card">

@@ -15,9 +15,10 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Check, Eye, EyeOff, Loader2, Plus, Users, Vibrate } from "@lucide/vue";
+import { ArrowDownUp, Check, Eye, EyeOff, Loader2, Plus, Users, Vibrate } from "@lucide/vue";
 import { call } from "@/lib/api";
 import { toast } from "@/composables/useNotify";
+import { useScrollbar } from "@/composables/useScrollbar";
 import { useStreamersStore } from "@/stores/streamers";
 import { useSettingsStore } from "@/stores/settings";
 import { Button } from "@/components/ui/button";
@@ -157,6 +158,10 @@ function statusLabel(status: string): string {
 const primaryTag = ref<(typeof PRIMARY_TAGS)[number]>("girls");
 const tag = ref<string | null>(null);
 const sortBy = ref<"stripRanking" | "trending">("stripRanking");
+/** 仅看带互动玩具的主播：服务端过滤（上游 autoTagInteractiveToy 自动标签），
+ *  与二级标签以 AND 叠加 / Toyed streamers only: server-side filter (upstream
+ *  autoTagInteractiveToy auto-tag), ANDed with the second-level tag */
+const toyOnly = ref(false);
 
 const models = ref<ScModel[]>([]);
 const loading = ref(false);
@@ -164,7 +169,37 @@ const loadingMore = ref(false);
 const hasMore = ref(true);
 const error = ref<string | null>(null);
 const sentinel = ref<HTMLElement | null>(null);
+/** 本页根滚动容器：页面在 App 外层滚动容器内又自成一层（h-full 阻断外层
+ *  滚动），因此必须自行挂 overlay 滚动条样式与滚动显隐监听 /
+ * This page's own root scroller: nested inside the App-level scroller (h-full
+ * blocks the outer one from ever scrolling), so it must carry the overlay
+ * scrollbar styling and its own reveal-on-scroll listener */
+const scrollEl = ref<HTMLElement | null>(null);
+useScrollbar(scrollEl);
 const addingSet = ref<Set<string>>(new Set());
+/** 已消耗的上游位次游标：按上游原始返回数推进，与去重后的展示列表长度
+ *  解耦——排行榜实时变动，若用 models.length 作 offset，去重收缩后分页
+ *  窗口会与上游位次错位重叠，重复反而越滤越多 /
+ * Upstream position cursor, advanced by the RAW upstream count and decoupled
+ * from the deduped list length — the ranking shifts live, so using
+ * models.length as the offset would misalign and overlap pagination windows
+ * once dedup shrinks the list, amplifying duplicates instead of removing them */
+const nextOffset = ref(0);
+/** 过滤条件世代号：每次切换分类/标签/排序递增。响应落地时世代不匹配
+ *  即整体丢弃——切换标签无论在飞什么请求都视作作废，只有最新世代的
+ *  结果能进入列表 /
+ * Filter generation: bumped on every category/tag/sort change. Responses whose
+ * captured generation no longer matches are discarded wholesale — switching
+ * tags voids whatever is in flight, and only the latest generation's results
+ * may enter the list */
+let generation = 0;
+/** 当前持有在飞请求的世代（-1 = 无在飞请求）。同世代内序列化分页请求，
+ *  跨世代允许并存——旧世代请求的结果落地即丢弃，不阻塞新世代的 reset /
+ * Generation owning the in-flight request (-1 = none). Serializes paginated
+ * requests within one generation while allowing overlap across generations —
+ * stale-generation responses are discarded on landing and never block the new
+ * generation's reset */
+let inflightGen = -1;
 let observer: IntersectionObserver | null = null;
 
 // ─── 隐私模式（本页独立键，与主页互不影响）/ Privacy mode (page-specific key, independent from the homepage) ───
@@ -241,16 +276,37 @@ function previewSrc(m: ScModel): string | null {
 
 // ─── 加载 / Loading ─────────────────────────────────────────────────────────
 
+/** 去重键：username 小写（上游唯一标识；小写防御大小写差异）/
+ * Dedup key: lowercase username (upstream-unique; lowercase guards case variance) */
+function dedupKey(m: ScModel): string {
+	return m.username.toLowerCase();
+}
+
 async function loadPage(reset: boolean) {
-	if (loadingMore.value || loading.value) return;
+	// 世代在入口捕获：此后异步等待期间用户可能切换过滤，落地时比对 /
+	// The generation is captured at entry: the user may switch filters during
+	// the await, and it is compared again on landing
+	const gen = generation;
+	// 同世代已有请求在飞 → 直接复用结果（等它落地即可），不再并发；
+	// 旧世代请求在飞不拦截——它落地即被丢弃，本请求是新世代合法持有者 /
+	// Same-generation request already in flight → reuse it (wait for its
+	// landing) instead of firing a parallel one; an in-flight OLD-generation
+	// request doesn't block — it's discarded on landing, and this request is
+	// the new generation's legitimate owner
+	if (inflightGen === gen) return;
 	if (!reset && !hasMore.value) return;
+	inflightGen = gen;
 	if (reset) {
 		loading.value = true;
 		error.value = null;
+		// reset 接管后旧世代续载的旋转圈不再有意义（其结果必被丢弃）/
+		// Once a reset takes over, a stale generation's continue-load spinner is
+		// meaningless (its result is guaranteed to be discarded)
+		loadingMore.value = false;
 	} else {
 		loadingMore.value = true;
 	}
-	const offset = reset ? 0 : models.value.length;
+	const offset = reset ? 0 : nextOffset.value;
 	try {
 		// 参数用 camelCase：Tauri invoke 自动转 snake_case 匹配 Rust 参数；
 		// web 端由 COMMAND_MAP 显式映射到 snake_case query 参数
@@ -263,33 +319,89 @@ async function loadPage(reset: boolean) {
 			sortBy: sortBy.value,
 			offset,
 			limit: PAGE_SIZE,
+			toyOnly: toyOnly.value,
 		});
+		// 落地前世代已变迁（等待期间用户切换了过滤）→ 整体丢弃：
+		// 不写列表、不动游标、不改 hasMore，全部交给新世代的请求处理 /
+		// Generation moved on while awaiting (the user switched filters) →
+		// discard wholesale: don't touch the list, the cursor, or hasMore —
+		// everything is left to the new generation's request
+		if (gen !== generation) return;
 		const list = res.models ?? [];
-		models.value = reset ? list : [...models.value, ...list];
-		// 返回不足一页即到底（上游 filteredCount 有封顶，不作依据）
+		// 排行榜实时变动：同一主播可能跨页重复返回——第一页末尾的主播滑出
+		// 名次后会在第二页开头再出现（用户看到「连着重复」），甚至同页内
+		// 也可能重复。按 username 去重，页内/跨页一并过滤 /
+		// The ranking shifts live: the same streamer can be returned across
+		// pages — one sliding out of page one's tail reappears at page two's
+		// head (the back-to-back duplicates users see), and even within a
+		// single page. Dedupe by username, covering both cases
+		const seen = new Set(reset ? [] : models.value.map(dedupKey));
+		const fresh: ScModel[] = [];
+		for (const m of list) {
+			const k = dedupKey(m);
+			if (seen.has(k)) continue;
+			seen.add(k);
+			fresh.push(m);
+		}
+		models.value = reset ? fresh : [...models.value, ...fresh];
+		// 游标按原始返回数推进（非去重后的新增数），否则窗口错位重叠 /
+		// Advance the cursor by the RAW count (not the deduped additions) —
+		// otherwise windows misalign and overlap
+		nextOffset.value = offset + list.length;
+		// 返回不足一页即到底（上游 filteredCount 有封顶，不作依据；判定用
+		// 原始页长——整页都是重复不代表上游到底）
 		// Fewer than a page returned = end reached (upstream filteredCount is
-		// capped, so it can't be trusted as the stop signal)
+		// capped, so it can't be trusted as the stop signal; the check uses
+		// the RAW page length — a full page of duplicates doesn't mean the
+		// upstream catalog is exhausted)
 		hasMore.value = list.length >= PAGE_SIZE;
 		// 首批预览图到位后启动 TLD 竞速（仅首次生效）
 		// Kick off the TLD race once the first previews arrive (first call wins)
 		const sample = list.find((m) => m.preview?.includes("doppiocdn."))?.preview;
 		if (sample) raceThumbsTld(sample);
 	} catch (e) {
+		// 过期世代的错误同样丢弃——不能覆盖新世代正在加载的状态 /
+		// Stale-generation errors are discarded too — they must not overwrite
+		// the state of the new generation's in-flight load
+		if (gen !== generation) return;
 		error.value = e instanceof Error ? e.message : String(e);
-		if (reset) models.value = [];
+		if (reset) {
+			models.value = [];
+			nextOffset.value = 0;
+		}
 		hasMore.value = false;
 	} finally {
-		loading.value = false;
-		loadingMore.value = false;
+		// 只有持有者本人才能放下旗帜与转圈——旧世代请求后到时不得
+		// 清掉新世代请求的加载态 / Only the owner may release the flags — a
+		// stale request landing later must not clear the new generation's
+		// loading state
+		if (inflightGen === gen) {
+			inflightGen = -1;
+			loading.value = false;
+			loadingMore.value = false;
+		}
 	}
 }
 
-/** 过滤条件变化 → 重置并从头加载；完成后同样补一次续载检查 /
- * Filter changed → reset and reload from scratch, then re-run the fill check */
-watch([primaryTag, tag, sortBy], () => {
-	hasMore.value = true;
-	void loadPage(true).then(() => fillViewport());
-});
+/** 过滤条件变化 → 世代递增并同步复位分页状态（无论之前在加载什么都直接
+ * 作废），然后从最新过滤条件从头加载；完成后同样补一次续载检查。
+ * flush:'sync' 让世代在赋值当刻递增，关闭与续载循环交错的窗口 /
+ * Filter changed → bump the generation and synchronously reset pagination
+ * state (whatever was loading is voided), then reload from scratch with the
+ * latest filters and re-run the fill check afterwards. flush:'sync' bumps the
+ * generation the instant the ref is assigned, closing the interleaving window
+ * with continue-load loops */
+watch(
+	[primaryTag, tag, sortBy, toyOnly],
+	() => {
+		generation++;
+		hasMore.value = true;
+		models.value = [];
+		nextOffset.value = 0;
+		void loadPage(true).then(() => fillViewport());
+	},
+	{ flush: "sync" },
+);
 
 // ─── 添加 / Add ─────────────────────────────────────────────────────────────
 
@@ -326,7 +438,18 @@ const MAX_REFRESH_PAGES = 5;
  * effectively a thumbnail refresh since they follow the live feed). */
 async function refreshStatuses() {
 	if (loading.value || loadingMore.value || models.value.length === 0) return;
-	const pages = Math.min(Math.ceil(models.value.length / PAGE_SIZE), MAX_REFRESH_PAGES);
+	// 世代捕获：并发回刷耗时较长，期间用户切换过滤则结果整体作废，
+	// 避免旧过滤的数据合并进新列表 / Capture the generation: the parallel
+	// refresh takes a while, and if the user switches filters in the meantime
+	// the result is voided wholesale — stale-filter data must not merge into
+	// the new list
+	const gen = generation;
+	// 覆盖范围按已消耗的上游位次（nextOffset）而非去重后的展示长度——
+	// 去重收缩后后者小于前者，用它会漏刷尾部主播的状态 /
+	// Coverage follows the consumed upstream positions (nextOffset), not the
+	// deduped list length — dedup shrinks the latter below the former, which
+	// would leave tail streamers unrefreshed
+	const pages = Math.min(Math.ceil(nextOffset.value / PAGE_SIZE), MAX_REFRESH_PAGES);
 	const results = await Promise.allSettled(
 		Array.from({ length: pages }, (_, i) =>
 			call<ScModelsResp>("list_sc_models", {
@@ -335,9 +458,11 @@ async function refreshStatuses() {
 				sortBy: sortBy.value,
 				offset: i * PAGE_SIZE,
 				limit: PAGE_SIZE,
+				toyOnly: toyOnly.value,
 			}),
 		),
 	);
+	if (gen !== generation) return;
 	const fresh = new Map<string, ScModel>();
 	for (const r of results) {
 		if (r.status === "fulfilled") {
@@ -376,8 +501,7 @@ const PRELOAD_MARGIN = 600;
 function sentinelInMargin(): boolean {
 	const el = sentinel.value;
 	if (!el) return false;
-	const rootBottom =
-		el.parentElement?.getBoundingClientRect().bottom ?? window.innerHeight;
+	const rootBottom = el.parentElement?.getBoundingClientRect().bottom ?? window.innerHeight;
 	return el.getBoundingClientRect().top <= rootBottom + PRELOAD_MARGIN;
 }
 
@@ -395,8 +519,15 @@ function sentinelInMargin(): boolean {
  * can't load" dead end. Scrolling stays observer-driven; this covers the gap
  * and unifies the continue-loading logic. */
 async function fillViewport() {
+	// 世代捕获：循环跨多次 await，期间切换过滤后本循环立即退出——
+	// 续载决策交由新世代自己的 fill 链 / Capture the generation: the loop
+	// spans multiple awaits, and once the user switches filters it exits
+	// immediately — continue-loading decisions belong to the new generation's
+	// own fill chain
+	const gen = generation;
 	await nextTick();
 	while (
+		gen === generation &&
 		hasMore.value &&
 		!loading.value &&
 		!loadingMore.value &&
@@ -437,7 +568,23 @@ onUnmounted(() => {
 </script>
 
 <template>
-	<div class="flex h-full min-h-0 flex-col gap-4 overflow-y-auto px-6 pt-6 pb-6">
+	<!-- 根滚动容器：scrollbar-overlay 统一项目的隐藏式细滚动条（否则这里
+		出现的是浏览器原生粗滚动条，与其他页面风格不一）；scrollbar-gutter
+		恒定预留滚动条槽位——加载态（无溢出、无滚动条）与加载完（溢出、
+		滚动条出现）之间容器宽度不再变化，右对齐控件组与 flex-wrap 标签
+		不再跳动重排（与 SetupView 同一先例）/
+		Root scroller: scrollbar-overlay unifies the project's auto-hiding thin
+		scrollbar (otherwise this page shows the browser's native chunky
+		scrollbar, inconsistent with every other page); scrollbar-gutter
+		permanently reserves the scrollbar lane — the container width no longer
+		changes between the loading state (no overflow, no scrollbar) and the
+		loaded state (overflow, scrollbar present), so the right-aligned
+		controls and flex-wrap tags stop jumping and reflowing (same precedent
+		as SetupView) -->
+	<div
+		ref="scrollEl"
+		class="flex h-full min-h-0 flex-col gap-4 overflow-y-auto [scrollbar-gutter:stable] scrollbar-overlay px-6 pt-6 pb-6"
+	>
 		<!-- 固定页头区：标题+一级页签随滚动钉在顶部。滚动容器带 pt-6 时，
 			sticky top:0 钉在 padding 下缘，滑过的内容会在上方 padding 条带
 		 透出——-top-6（钉点上移）+ -mt-6（吃掉容器 padding）+ pt-6（内部
@@ -461,11 +608,38 @@ onUnmounted(() => {
 					</p>
 				</div>
 				<div class="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center">
+					<!-- 互动玩具筛选开关：服务端过滤（上游 autoTagInteractiveToy 自动
+						标签，与二级标签 AND 叠加）。激活态切换为实心 default
+						变体——outline 上叠加 bg-primary/10 会被其 dark:bg-input/30
+						变体盖掉且 10% 透明度本身也难以察觉。default 变体没有
+						边框而 outline 有 1px 边框——激活态补 border-primary
+						（与底色同色，不可见）占位，否则切换时宽度跳动 2px /
+						Toy filter toggle: server-side filter (upstream
+						autoTagInteractiveToy auto-tag, ANDed with the
+						second-level tag). The active state switches to the solid
+						default variant — bg-primary/10 layered on outline gets
+						overridden by its dark:bg-input/30 variant and is too
+						faint at 10% opacity anyway. The default variant has no
+						border while outline carries a 1px one — the active state
+						adds border-primary (same color as the background,
+						invisible) to occupy the lane, otherwise toggling shifts
+						the width by 2px -->
+					<Button
+						:variant="toyOnly ? 'default' : 'outline'"
+						class="w-full cursor-pointer sm:w-auto sm:shrink-0"
+						:class="toyOnly ? 'border border-primary' : ''"
+						:aria-pressed="toyOnly"
+						@click="toyOnly = !toyOnly"
+					>
+						<Vibrate class="size-4" />
+						{{ t("stripchat.toyOnly") }}
+					</Button>
 					<Select v-model="privacyMode">
 						<SelectTrigger
 							class="w-full cursor-pointer sm:w-auto sm:shrink-0"
 							:title="t('home.privacy.label')"
 						>
+							<EyeOff class="size-4 shrink-0 text-muted-foreground mr-1" />
 							<SelectValue />
 						</SelectTrigger>
 						<SelectContent>
@@ -482,6 +656,7 @@ onUnmounted(() => {
 					</Select>
 					<Select v-model="sortBy">
 						<SelectTrigger class="w-full cursor-pointer gap-2 sm:w-auto sm:shrink-0">
+							<ArrowDownUp class="size-4 shrink-0 text-muted-foreground mr-1" />
 							<SelectValue />
 						</SelectTrigger>
 						<SelectContent>

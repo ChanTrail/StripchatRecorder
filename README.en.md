@@ -21,7 +21,7 @@ A self-hosted Stripchat live stream recorder with a web-based management UI. Sup
     - Cross-forwarding between modes: launch a face search on any streamer from name results, or switch to a name search from face results
     - One-click add to recording list directly from result cards
 - **Rename tracking**: at add time, fetches and persists the Stripchat internal user ID via the user-ID API; all subsequent status polls query by ID directly, enabling automatic rename detection and record updates without manual re-adding
-- **StripChat browse page**: browse live streams by official Stripchat categories (Girls/Couples/Men/Trans) with trait & language tag filters, sorting, and infinite scroll — add a streamer to the tracked list with one click on the card; card badges flag features like interactive toys (TOY); card status silently refreshes on the poll interval; on the desktop app, clicking a card opens the built-in relay stream in a local player (a custom player or auto-detected mpv/VLC/PotPlayer/IINA etc.); list and snapshot requests use their own dedicated proxy and mirror settings
+- **StripChat browse page**: browse live streams by official Stripchat categories (Girls/Couples/Men/Trans) with trait & language tag filters, an interactive-toy-only filter, sorting, and infinite scroll — add a streamer to the tracked list with one click on the card; card badges flag features like interactive toys (TOY); card status silently refreshes on the poll interval; on the desktop app, clicking a card opens the built-in relay stream in a local player (a custom player or auto-detected mpv/VLC/PotPlayer/IINA etc.); list and snapshot requests use their own dedicated proxy and mirror settings
 - **Privacy mode**: blur thumbnails with three levels (Off / Live only / All images); toggled independently on the streamer list page and the StripChat browse page, and any single image can be unblurred individually
 - **HLS Relay**: proxy a streamer's live stream to any player without recording — open `/stream/{modelname}` to start automatically; supports multiple simultaneous clients; `?resolution=&codec=&preference=` query params temporarily override the stream selection
 - Supports split network proxies: configure the Stripchat API proxy, CDN chunk proxy, browse-page proxy, and camgirlfinder proxy separately
@@ -123,7 +123,7 @@ The following options are available in the Web UI under Settings:
 | FFmpeg preference              | Choose between the FFmpeg on the system PATH and the one in the program's `tools` folder; when unset, a selection wizard pops up after launch                                                                                                                                   |
 | Auto-update FFmpeg when idle   | Periodically checks and auto-updates the program-downloaded FFmpeg in `tools` while no recording or post-processing task is running; on by default                                                                                                                              |
 | Check for beta updates         | Whether to also check pre-release (beta) builds; forced on for beta builds                                                                                                                                                                                                      |
-| Custom player (Desktop)        | Player program launched for relay streams, recording files, and media files; empty = auto-detect (relay streams probe mpv/VLC/PotPlayer etc., recordings use the system association)                                                                                              |
+| Custom player (Desktop)        | Player program launched for relay streams, recording files, and media files; empty = auto-detect (relay streams probe mpv/VLC/PotPlayer etc., recordings use the system association)                                                                                            |
 
 ### Network Proxies and Mirror
 
@@ -237,6 +237,8 @@ FFmpeg-Builds-Full publishes **platform tracks** (linux ships a default track an
 ## Building from Source
 
 **Prerequisites:** Rust, Node.js (LTS), [pnpm](https://pnpm.io/installation) (version pinned by `packageManager` in the root `package.json`; install with `npm install -g pnpm@12.23.0`), ffmpeg (optional: if missing, the program automatically downloads it into the `tools` folder next to the program on startup)
+
+**Windows note:** A working CMake installation and C++ build environment are required (typically the C++ workload in Visual Studio Build Tools). If NASM is not available on `PATH`, the build scripts automatically download a pinned-version, hash-verified portable copy into `build_tmp/build-tools/`; no manual installation or system `PATH` change is needed. This mechanism covers the repository scripts and CI; when invoking `cargo` directly and bypassing the scripts, you still need to provide NASM yourself.
 
 ### First-launch Setup
 

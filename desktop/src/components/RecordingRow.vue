@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Tooltip } from "@/components/ui/tooltip";
 import { TableRow, TableCell } from "@/components/ui/table";
-import { Loader2, Image } from "@lucide/vue";
+import { Loader2, Image, Play, Clapperboard, Trash2 } from "@lucide/vue";
 import SegmentStatsBadges from "@/components/SegmentStatsBadges.vue";
 import PostprocessProgressCell from "@/components/PostprocessProgressCell.vue";
 import type { RecordingFile } from "@/types/recordings";
@@ -112,8 +112,10 @@ const segmentFailed = computed(() => props.segmentStats?.failed ?? props.file.se
 					:disabled="file.is_recording"
 					:title="file.is_recording ? t('recordings.actions.playDisabled') : ''"
 					@click="$emit('open')"
-					>{{ t("recordings.actions.play") }}</Button
 				>
+					<Play class="size-3.5" />
+					<span>{{ t("recordings.actions.play") }}</span>
+				</Button>
 				<Button
 					v-if="hasContactSheet"
 					size="sm"
@@ -144,7 +146,10 @@ const segmentFailed = computed(() => props.segmentStats?.failed ?? props.file.se
 						@click="$emit('run-postprocess')"
 					>
 						<Loader2 v-if="ppStatus === 'running'" class="size-3.5 animate-spin" />
-						<span v-else>{{ t("recordings.actions.postprocess") }}</span>
+						<template v-else>
+							<Clapperboard class="size-3.5" />
+							<span>{{ t("recordings.actions.postprocess") }}</span>
+						</template>
 					</Button>
 				</Tooltip>
 				<Button
@@ -153,8 +158,10 @@ const segmentFailed = computed(() => props.segmentStats?.failed ?? props.file.se
 					:disabled="file.is_recording"
 					:title="file.is_recording ? t('recordings.actions.deleteDisabled') : ''"
 					@click="$emit('delete')"
-					>{{ t("recordings.actions.delete") }}</Button
 				>
+					<Trash2 class="size-3.5" />
+					<span>{{ t("recordings.actions.delete") }}</span>
+				</Button>
 			</div>
 		</TableCell>
 	</TableRow>

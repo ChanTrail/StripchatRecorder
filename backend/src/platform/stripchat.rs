@@ -19,18 +19,21 @@
 //!
 //! # 子模块 / Submodules
 //! - [`net`]：HTTP 客户端构建与 URL/错误工具 / HTTP client construction and URL/error utilities
+//! - [`mirror`]：镜像站配置规范化与 URL 改写 / mirror configuration normalization and URL rewriting
 //! - [`api`]：API 请求通道与 cam/user-ids/浏览列表端点 / API plumbing and cam/user-ids/browse endpoints
 //! - [`stream`]：直播状态查询与播放列表获取 / live-status queries and playlist retrieval
 //! - [`cdn`]：CDN 直取 + 多 TLD/ECH 兜底竞速下载 / CDN direct fetch + multi-TLD/ECH fallback racing
 
 use crate::core::error::Result;
 use crate::recording::hls::MouflonKeys;
+use mirror::MirrorConfig;
 use net::{build_api_client, build_client};
 use std::sync::Arc;
 use std::time::Duration;
 
 mod api;
 mod cdn;
+mod mirror;
 pub(crate) mod net;
 mod stream;
 
@@ -157,10 +160,10 @@ pub struct StripchatApi {
 	/// steering, and once direct fails the race carries one ECH leg on the
 	/// source URL plus one per candidate
 	cdn_ech: Option<crate::ech::EchClients>,
-	/// 可选的镜像站域名 / Optional mirror site domain
-	sc_mirror: Option<String>,
-	/// 镜像站协议（"https" 或 "http"）/ Mirror site scheme ("https" or "http")
-	sc_mirror_scheme: String,
+	/// 可选的镜像站改写规则（构造时已剥离协议前缀并确定最终协议）/
+	/// Optional mirror rewrite rule (scheme prefix stripped and final scheme
+	/// resolved at construction time)
+	sc_mirror: Option<MirrorConfig>,
 	/// 各 CDN 节点的首选 TLD 缓存（节点 ID -> TLD）/ Preferred TLD cache per CDN node (node ID -> TLD)
 	preferred_tld_by_node: Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>,
 	/// Mouflon 解密密钥（pdkey 与 keystream，按 pkey 索引），用于 playlist URL 匹配与分片 URL 解密
@@ -198,7 +201,21 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl StripchatApi {
 	/// 创建完整的 API 客户端（API + CDN，带 CDN TLD 缓存）。
+	/// `sc_mirror` 同时兼容裸主机名与带协议的完整 URL；显式 http/https
+	/// 优先于 `sc_mirror_scheme`。
+	///
 	/// Create a full API client (API + CDN, with CDN TLD cache).
+	/// `sc_mirror` accepts both a bare host and a full URL with a scheme;
+	/// an explicit http/https scheme wins over `sc_mirror_scheme`.
+	///
+	/// Params：
+	/// - `api_proxy` (`Option<&str>`)：API 请求代理 URL / proxy URL for API requests
+	/// - `cdn_proxy` (`Option<&str>`)：CDN 分片下载代理 URL / proxy URL for CDN segment downloads
+	/// - `sc_mirror` (`Option<&str>`)：镜像站地址（可为空）/ optional mirror site address
+	/// - `sc_mirror_scheme` (`Option<&str>`)：镜像站默认协议 / default mirror site scheme
+	/// - `preferred_tld_by_node` (`Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>`)：
+	///   CDN 节点首选 TLD 共享缓存 / shared preferred-TLD cache for CDN nodes
+	/// - `ech_enabled` (`bool`)：是否启用 ECH / whether ECH is enabled
 	pub fn new(
 		api_proxy: Option<&str>,
 		cdn_proxy: Option<&str>,
@@ -247,11 +264,12 @@ impl StripchatApi {
 			cdn_client,
 			api_ech,
 			cdn_ech,
-			sc_mirror: sc_mirror.filter(|s| !s.is_empty()).map(|s| s.to_string()),
-			sc_mirror_scheme: sc_mirror_scheme
-				.filter(|s| *s == "http" || *s == "https")
-				.unwrap_or("https")
-				.to_string(),
+			// 在构造时统一规范化镜像地址：浏览页镜像由前端保存为完整 URL，
+			// 主镜像的旧配置则可能只是裸主机名；两种形态都在这里收敛
+			// Normalize the mirror once at construction time: the browse-page
+			// mirror is persisted by the frontend as a full URL, while legacy
+			// primary-mirror configs may be bare hostnames — both forms converge here
+			sc_mirror: MirrorConfig::parse(sc_mirror, sc_mirror_scheme),
 			preferred_tld_by_node,
 			mouflon_keys: MouflonKeys::default(),
 			preferred_resolution: 0,
@@ -262,13 +280,20 @@ impl StripchatApi {
 
 	/// 用 StripChat 浏览页专用网络设置构造 API 客户端：镜像/代理与主 API 设置
 	/// 相互独立——`sc_browse_*` 留空时直连 stripchat.com，不回退到全局值；
-	/// ECH 与镜像协议仍沿用全局开关。
+	/// ECH 仍沿用全局开关。浏览页镜像由前端保存为完整 URL 时，URL 自带的
+	/// http/https 协议优先；无协议的旧值才回退到全局 `sc_mirror_scheme`。
 	///
 	/// Build an API client from the StripChat browse page's dedicated network
 	/// settings: mirror/proxy are independent from the main API settings —
 	/// empty `sc_browse_*` values mean a direct connection to stripchat.com
-	/// (NOT a fallback to the global values); ECH and the mirror scheme still
-	/// follow the global settings.
+	/// (NOT a fallback to the global values); ECH still follows the global
+	/// switch. When the browse mirror is persisted by the frontend as a full
+	/// URL, its embedded http/https scheme wins; only scheme-less legacy
+	/// values fall back to the global `sc_mirror_scheme`.
+	///
+	/// Params：
+	/// - `settings` (`&crate::config::app_state::Settings`)：当前应用设置 /
+	///   current application settings
 	pub fn new_for_browse(settings: &crate::config::app_state::Settings) -> Result<Self> {
 		Self::new_api_only(
 			settings.sc_browse_proxy_url.as_deref(),
@@ -281,6 +306,13 @@ impl StripchatApi {
 
 	/// 创建仅用于 API 请求的客户端（不需要 CDN TLD 缓存，适用于验证用户名等场景）。
 	/// Create an API-only client (no CDN TLD cache, suitable for username verification, etc.).
+	///
+	/// Params：
+	/// - `api_proxy` (`Option<&str>`)：API 请求代理 URL / proxy URL for API requests
+	/// - `cdn_proxy` (`Option<&str>`)：CDN 分片下载代理 URL / proxy URL for CDN segment downloads
+	/// - `sc_mirror` (`Option<&str>`)：镜像站地址（可为空）/ optional mirror site address
+	/// - `sc_mirror_scheme` (`Option<&str>`)：镜像站默认协议 / default mirror site scheme
+	/// - `ech_enabled` (`bool`)：是否启用 ECH / whether ECH is enabled
 	pub fn new_api_only(
 		api_proxy: Option<&str>,
 		cdn_proxy: Option<&str>,
@@ -348,20 +380,11 @@ impl StripchatApi {
 		self.preferred_codec.unwrap_or("")
 	}
 
-	/// 将 stripchat.com 域名替换为镜像站域名（若已配置），并替换协议。
+	/// 将 stripchat.com 域名替换为镜像站地址（若已配置），并替换协议。
 	/// Replace the stripchat.com domain (and scheme if configured) with the mirror site.
 	fn api_url(&self, url: &str) -> String {
 		match &self.sc_mirror {
-			Some(mirror) => {
-				let replaced = url.replace("stripchat.com", mirror);
-				// 替换协议：将 https:// 替换为配置的 scheme://
-				// Replace scheme: https:// → configured scheme://
-				if self.sc_mirror_scheme == "http" {
-					replaced.replacen("https://", "http://", 1)
-				} else {
-					replaced
-				}
-			}
+			Some(mirror) => mirror.rewrite_url(url),
 			None => url.to_string(),
 		}
 	}
@@ -370,14 +393,7 @@ impl StripchatApi {
 	/// Return the site-root Referer adapted for the mirror site (scheme://host/).
 	fn referer_base(&self) -> String {
 		match &self.sc_mirror {
-			Some(mirror) => {
-				let replaced = REFERER.replace("stripchat.com", mirror);
-				if self.sc_mirror_scheme == "http" {
-					replaced.replacen("https://", "http://", 1)
-				} else {
-					replaced
-				}
-			}
+			Some(mirror) => mirror.rewrite_url(REFERER),
 			None => REFERER.to_string(),
 		}
 	}
@@ -395,5 +411,69 @@ impl StripchatApi {
 		// REFERER ends with "/"; strip the leading "/" from path to avoid double slashes
 		let path = path.trim_start_matches('/');
 		format!("{}{}", base, path)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::StripchatApi;
+
+	/// 带协议的镜像地址经完整客户端构造后仍不会拼出重复协议（用户反馈回归用例）。
+	/// A mirror address carrying a scheme still never produces a duplicated
+	/// scheme after construction through the full client (user-reported regression).
+	#[test]
+	fn full_url_mirror_rewrite_does_not_duplicate_scheme() {
+		let api = StripchatApi::new_api_only(
+			None,
+			None,
+			Some("https://sc.chantrail.com"),
+			Some("https"),
+			false,
+		)
+		.expect("api client should build");
+
+		assert_eq!(
+			api.api_url(
+				"https://stripchat.com/api/front/models?limit=40&offset=0&primaryTag=girls&sortBy=stripRanking"
+			),
+			"https://sc.chantrail.com/api/front/models?limit=40&offset=0&primaryTag=girls&sortBy=stripRanking"
+		);
+		assert_eq!(api.referer_base(), "https://sc.chantrail.com/");
+	}
+
+	/// 裸主机名镜像继续沿用独立协议设置，保持旧配置兼容。
+	/// Bare-host mirrors keep using the separate scheme setting, preserving
+	/// compatibility with older configurations.
+	#[test]
+	fn bare_host_mirror_keeps_legacy_scheme_behavior() {
+		let api =
+			StripchatApi::new_api_only(None, None, Some("sc.chantrail.com"), Some("http"), false)
+				.expect("api client should build");
+
+		assert_eq!(
+			api.api_url("https://stripchat.com/api/front/models"),
+			"http://sc.chantrail.com/api/front/models"
+		);
+		assert_eq!(api.referer_base(), "http://sc.chantrail.com/");
+	}
+
+	/// 浏览页设置中的完整镜像 URL 经 `new_for_browse` 接线后正确生效。
+	/// A full mirror URL in the browse-page settings applies correctly through
+	/// the `new_for_browse` wiring.
+	#[test]
+	fn browse_settings_full_mirror_url_is_applied() {
+		let settings = crate::config::app_state::Settings {
+			sc_browse_mirror_url: Some("https://sc.chantrail.com".to_string()),
+			sc_mirror_scheme: "https".to_string(),
+			..Default::default()
+		};
+		let api = StripchatApi::new_for_browse(&settings).expect("browse api client should build");
+
+		assert_eq!(
+			api.api_url(
+				"https://stripchat.com/api/front/models?limit=40&offset=0&primaryTag=girls&sortBy=stripRanking"
+			),
+			"https://sc.chantrail.com/api/front/models?limit=40&offset=0&primaryTag=girls&sortBy=stripRanking"
+		);
 	}
 }

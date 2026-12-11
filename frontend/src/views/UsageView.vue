@@ -55,10 +55,14 @@ import {
 import { useI18n } from "vue-i18n";
 import { formatSize, formatDuration } from "@/utils/format";
 import { useMobileLayout } from "@/composables/useMobileLayout";
+import { useScrollbar } from "@/composables/useScrollbar";
 
 const { t } = useI18n();
 /** UA 级移动端判定（会话内不变）/ UA-based mobile detection (static per session) */
 const { isMobile } = useMobileLayout();
+/** 进程表滚动容器引用（隐藏式滚动条）/ Process table scroll container ref (overlay scrollbar) */
+const tableScrollEl = ref<HTMLElement | null>(null);
+useScrollbar(tableScrollEl);
 
 /** 轮询间隔（后端单次采集 ~450ms，此处为响应后的停顿）/
  * Poll interval (backend collection ~450 ms; this is the pause AFTER a response) */
@@ -390,7 +394,16 @@ onUnmounted(() => {
 		     Process table/list (own scroll region; sticky header; horizontal
 		     scroll fallback on narrow windows; per-process cards on mobile) -->
 		<Card class="overflow-hidden py-0" :class="isMobile ? 'order-5' : 'flex-1 min-h-0'">
-			<div :class="{ 'h-full overflow-auto': !isMobile }">
+			<!-- 进程表滚动区：scrollbar-overlay 统一隐藏式细滚动条；内嵌表格区不加
+				gutter（恒占宽度不值，且溢出状态随进程数相对稳定）/
+				Process table scroll region: scrollbar-overlay unifies the auto-hiding
+				thin scrollbar; no gutter in the embedded table region (permanent width
+				loss not worth it; overflow state is stable with process count) -->
+			<div
+				ref="tableScrollEl"
+				class="scrollbar-overlay"
+				:class="{ 'h-full overflow-auto': !isMobile }"
+			>
 				<!-- ── 桌面端：表格 / Desktop: table ── -->
 				<Table v-if="!isMobile" class="min-w-[920px]">
 					<TableHeader class="sticky top-0 z-10">

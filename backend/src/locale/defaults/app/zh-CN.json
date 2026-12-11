@@ -171,7 +171,10 @@
 		"openDir": "打开目录",
 		"loading": "加载中...",
 		"empty": "暂无录制文件",
-		"resetZoom": "{pct}% · 重置",
+		"resetZoom": "重置缩放",
+		"zoomControl": "缩放控制",
+		"zoomSlider": "缩放滑块",
+		"zoomPercentInput": "输入缩放百分比",
 		"table": {
 			"filename": "文件名",
 			"size": "大小",
@@ -412,6 +415,7 @@
 	"settings": {
 		"title": "设置",
 		"loading": "加载中...",
+		"loadFailed": "加载设置失败",
 		"saved": "设置已保存",
 		"saving": "保存中…",
 		"saveFailed": "自动保存失败",
@@ -437,6 +441,10 @@
 			"changeTitle": "修改分片流输出目录",
 			"changeMessage": "将分片流输出目录改为：\n{dir}\n\n此更改将在下次录制时生效。",
 			"changeConfirm": "确认"
+		},
+		"autoRecordDefault": {
+			"label": "添加主播时默认开启自动录制",
+			"hint": "开启后，新添加的主播默认启用上线自动录制；关闭后添加的主播需在卡片上手动开启。仅影响之后添加的主播，不影响已添加的主播。"
 		},
 		"maxPpConcurrent": {
 			"label": "最大并发后处理数",
@@ -828,6 +836,7 @@
 		"empty": "该分类暂无主播",
 		"error": "加载失败：{message}",
 		"toy": "互动玩具",
+		"toyOnly": "只看互动玩具",
 		"play": "用系统播放器播放转发流",
 		"playFailed": "唤起播放器失败：{message}",
 		"noPlayer": "未找到可用的播放器，请安装 VLC、mpv 或 PotPlayer",

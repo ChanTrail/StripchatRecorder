@@ -167,7 +167,12 @@ const EMA_ALPHA: f32 = 0.3;
 /// adjustments. Global CPU is always meaningful, so unlike per-task metrics it
 /// never needs resetting when nothing is running.
 pub struct LoadSampler {
-	sys: System,
+	/// sysinfo 0.40 起构造器可失败——失败时退化为 None，采样产出零值中性
+	/// 快照（不产生压力信号，与监控缺失时的既有行为一致）。/ Constructors
+	/// are fallible since sysinfo 0.40 — on failure this degrades to None and
+	/// sampling yields zeroed neutral snapshots (no pressure signal, matching
+	/// the behavior of running without monitoring).
+	sys: Option<System>,
 	/// EMA 平滑后的全局 CPU（百分点），None 表示尚未采样
 	/// EMA-smoothed global CPU (pct points); None before the first sample
 	ema_cpu: Option<f32>,
@@ -183,19 +188,33 @@ impl LoadSampler {
 	/// 创建采样器并完成第一次 CPU 采样（为差值计算热身）。
 	/// Create a sampler and perform the first CPU sample (warm-up for delta computation).
 	pub fn new() -> Self {
-		let mut sys = System::new_with_specifics(
+		// sysinfo 0.40：`with_cpu_usage` 更名 `with_usage`；构造返回 Result。/
+		// sysinfo 0.40: `with_cpu_usage` was renamed to `with_usage`; the
+		// constructor returns Result.
+		let sys = System::new_with_specifics(
 			RefreshKind::nothing()
-				.with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
+				.with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
 				.with_memory(MemoryRefreshKind::nothing().with_ram()),
-		);
-		// 第一次刷新仅用于建立基准，CPU 使用率在下一次刷新时才有意义
-		// First refresh only establishes a baseline; CPU usage becomes meaningful after the next refresh
-		sys.refresh_specifics(
-			RefreshKind::nothing()
-				.with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
-				.with_memory(MemoryRefreshKind::nothing().with_ram()),
-		);
-		Self { sys, ema_cpu: None }
+		)
+		.map_err(|e| tracing::warn!("sysinfo System init failed, load monitor degraded: {e}"))
+		.ok();
+		if let Some(mut sys) = sys {
+			// 第一次刷新仅用于建立基准，CPU 使用率在下一次刷新时才有意义
+			// First refresh only establishes a baseline; CPU usage becomes meaningful after the next refresh
+			sys.refresh_specifics(
+				RefreshKind::nothing()
+					.with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
+					.with_memory(MemoryRefreshKind::nothing().with_ram()),
+			);
+			return Self {
+				sys: Some(sys),
+				ema_cpu: None,
+			};
+		}
+		Self {
+			sys: None,
+			ema_cpu: None,
+		}
 	}
 
 	/// 刷新系统数据，更新全局 CPU 的 EMA 平滑器，并返回当前负载快照。
@@ -203,14 +222,26 @@ impl LoadSampler {
 	/// Refresh system data, update the global-CPU EMA smoother, and return the
 	/// current load snapshot.
 	pub fn sample(&mut self) -> LoadSnapshot {
-		self.sys.refresh_specifics(
+		// sysinfo 初始化失败的降级路径：产出零值中性快照（无压力信号）。/
+		// Degraded path after sysinfo init failure: zeroed neutral snapshot
+		// (no pressure signal).
+		let Some(sys) = self.sys.as_mut() else {
+			return LoadSnapshot {
+				cpu_usage_pct: 0.0,
+				smoothed_cpu_pct: 0.0,
+				mem_usage_pct: 0.0,
+				mem_available_bytes: 0,
+				mem_total_bytes: 0,
+			};
+		};
+		sys.refresh_specifics(
 			RefreshKind::nothing()
-				.with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
+				.with_cpu(sysinfo::CpuRefreshKind::nothing().with_usage())
 				.with_memory(MemoryRefreshKind::nothing().with_ram()),
 		);
 
 		// 全局 CPU 使用率（所有逻辑核的平均值）/ Global CPU usage (average across all logical cores)
-		let cpu_usage_pct = self.sys.global_cpu_usage();
+		let cpu_usage_pct = sys.global_cpu_usage();
 
 		// 全局 CPU EMA：新样本 = 本次全局值 / Global CPU EMA: new sample = this global value
 		let smoothed_cpu_pct = match self.ema_cpu {
@@ -220,8 +251,8 @@ impl LoadSampler {
 		self.ema_cpu = Some(smoothed_cpu_pct);
 
 		// 内存使用率 / Memory usage
-		let total = self.sys.total_memory();
-		let available = self.sys.available_memory();
+		let total = sys.total_memory();
+		let available = sys.available_memory();
 		let used = total.saturating_sub(available);
 		let mem_usage_pct = if total > 0 {
 			(used as f64 / total as f64 * 100.0) as f32

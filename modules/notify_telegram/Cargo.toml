@@ -1,6 +1,6 @@
 [package]
 name = "notify_telegram"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 
 [[bin]]
@@ -10,9 +10,9 @@ path = "src/main.rs"
 [dependencies]
 pp_utils = { path = "../pp_utils" }
 serde_json = "1"
-grammers-client   = { version = "0.11", features = ["proxy", "fs"] }
-grammers-session  = { version = "0.11", features = ["sqlite-storage"] }
-grammers-mtsender = { version = "0.11", features = ["proxy"] }
+grammers-client   = { version = "0.12", features = ["proxy", "fs"] }
+grammers-session  = { version = "0.12", features = ["sqlite-storage"] }
+grammers-mtsender = { version = "0.12", features = ["proxy"] }
 futures  = "0.3"
 tokio    = { version = "1", features = ["rt", "rt-multi-thread", "macros"] }
 dirs = "7"

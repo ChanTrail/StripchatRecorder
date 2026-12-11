@@ -2,10 +2,15 @@
     图片预览对话框组件 / Image Preview Dialog Component
 
     带缩放（滚轮/双指捏合，以光标为锚点）和平移（拖拽/单指）功能的图片预览弹窗。
+    底部中央提供默认仅显示倍率、hover/focus/触屏点按时展开的灵动岛式缩放控制；
+    展开后点击倍率可直接输入目标值。
     移动端全屏覆盖，左上角显示返回按钮。
     内部持有全部预览状态，通过 openPreview(url, title) 暴露给父组件调用。
 
     Image preview dialog with zoom (mouse wheel / pinch) and pan (drag / single-finger) support.
+    A Dynamic-Island-style zoom control sits at the bottom center: percentage-only by
+    default and expanded on hover/focus/touch; clicking the percentage while expanded
+    allows typing a target value directly.
     On mobile: full-screen overlay with a back button in the top-left corner.
     Holds all preview state internally; exposes openPreview(url, title) for the parent to call.
 
@@ -16,12 +21,10 @@
 import { onMounted, onUnmounted, watchEffect } from "vue";
 import { useImagePreview } from "@/composables/useImagePreview";
 import { useMobileLayout } from "@/composables/useMobileLayout";
-import { Button } from "@/components/ui/button";
+import ImagePreviewZoomControl from "@/components/ImagePreviewZoomControl.vue";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ArrowLeft } from "@lucide/vue";
-import { useI18n } from "vue-i18n";
 
-const { t } = useI18n();
 const { isMobile } = useMobileLayout();
 
 const {
@@ -31,12 +34,14 @@ const {
 	previewTitle,
 	previewScale,
 	previewZoomPercent,
+	isPreviewImageReady,
 	previewTranslate,
 	previewViewportRef,
 	previewImageRef,
 	isDragging,
 	viewportSize,
 	resetPreviewTransform,
+	setPreviewZoomPercent,
 	onPreviewImageLoad,
 	onPreviewWheel,
 	onPreviewMousedown,
@@ -145,17 +150,15 @@ defineExpose({ openPreview });
 					}"
 				/>
 
-				<!-- 重置缩放按钮 / Reset zoom button -->
+				<!-- 缩放控制胶囊：默认仅显示倍率，hover/focus/触屏点按时展开 / Zoom-control pill: percentage-only by default; expands on hover/focus/touch -->
 				<Transition name="fade">
-					<Button
-						v-if="previewScale !== 1"
-						variant="secondary"
-						size="sm"
-						class="absolute bottom-6 left-1/2 -translate-x-1/2 z-10 rounded-full bg-black/60 hover:bg-black/80 text-white text-xs px-3 py-1.5 backdrop-blur-sm"
-						@click="resetPreviewTransform"
-					>
-						{{ t("recordings.resetZoom", { pct: previewZoomPercent }) }}
-					</Button>
+					<ImagePreviewZoomControl
+						v-if="isPreviewImageReady"
+						:zoom-percent="previewZoomPercent"
+						class="absolute bottom-6 left-1/2 -translate-x-1/2 z-10"
+						@update:zoom-percent="setPreviewZoomPercent"
+						@reset="resetPreviewTransform"
+					/>
 				</Transition>
 			</div>
 		</div>
@@ -205,20 +208,15 @@ defineExpose({ openPreview });
 						transition: isDragging ? 'opacity 0.2s' : 'opacity 0.2s, transform 0.1s',
 					}"
 				/>
+				<!-- 缩放控制胶囊：默认仅显示倍率，hover/focus/触屏点按时展开 / Zoom-control pill: percentage-only by default; expands on hover/focus/touch -->
 				<Transition name="fade">
-					<Button
-						v-if="previewScale !== 1"
-						variant="secondary"
-						size="sm"
-						class="absolute bottom-5 left-1/2 -translate-x-1/2 z-10 rounded-full bg-black/60 hover:bg-black/80 text-white text-xs px-3 py-1.5 backdrop-blur-sm"
-						@click="resetPreviewTransform"
-					>
-						{{
-							t("recordings.resetZoom", {
-								pct: previewZoomPercent,
-							})
-						}}
-					</Button>
+					<ImagePreviewZoomControl
+						v-if="isPreviewImageReady"
+						:zoom-percent="previewZoomPercent"
+						class="absolute bottom-5 left-1/2 -translate-x-1/2 z-10"
+						@update:zoom-percent="setPreviewZoomPercent"
+						@reset="resetPreviewTransform"
+					/>
 				</Transition>
 			</div>
 		</DialogContent>

@@ -33,7 +33,7 @@ import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
 import { ref, watch, computed } from "vue";
 import { useFastThumbnail } from "@/composables/useFastThumbnail";
-import { X, Circle, Check, Eye, EyeOff } from "@lucide/vue";
+import { X, Circle, Square, Check, Eye, EyeOff } from "@lucide/vue";
 import { useI18n } from "vue-i18n";
 
 const props = defineProps<{
@@ -235,6 +235,7 @@ function onCardClick() {
 					:title="!streamer.is_recordable ? streamer.status : ''"
 					@click.stop="emit('start')"
 				>
+					<Circle class="size-3 fill-current" />
 					{{ t("streamerCard.startRecording") }}
 				</Button>
 				<Button
@@ -244,6 +245,7 @@ function onCardClick() {
 					class="flex-1"
 					@click.stop="emit('stop')"
 				>
+					<Square class="size-3 fill-current" />
 					{{ t("streamerCard.stopRecording") }}
 				</Button>
 

@@ -25,6 +25,7 @@ const {
 	buildModules,
 	installDesktop,
 	desktopAppDataDir,
+	withWindowsBuildToolsEnv,
 } = require("./common");
 
 /**
@@ -77,5 +78,5 @@ buildModules("debug", MODULES_OUT, null, platform);
 step(3, TOTAL, "Starting Tauri dev (build_tmp/desktop/target/)");
 run("pnpm exec tauri dev", {
 	cwd: DESKTOP,
-	env: { ...process.env, CARGO_TARGET_DIR: DESKTOP_TARGET },
+	env: withWindowsBuildToolsEnv({ CARGO_TARGET_DIR: DESKTOP_TARGET }),
 });

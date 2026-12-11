@@ -11,6 +11,7 @@ import { useCommunityStore } from "@/stores/community";
 import type { CommunityModule } from "@/stores/community";
 import { useSettingsStore } from "@/stores/settings";
 import { useNotify } from "@/composables/useNotify";
+import { useScrollbar } from "@/composables/useScrollbar";
 import { marked } from "marked";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -44,6 +45,12 @@ const { t } = useI18n();
 const store = useCommunityStore();
 const settingsStore = useSettingsStore();
 const { toast } = useNotify();
+/** 模块列表主滚动容器引用 / Module list main scroll container ref */
+const listScrollEl = ref<HTMLElement | null>(null);
+useScrollbar(listScrollEl);
+/** 详情面板滚动容器引用 / Detail panel scroll container ref */
+const detailScrollEl = ref<HTMLElement | null>(null);
+useScrollbar(detailScrollEl);
 
 onMounted(async () => {
 	if (!settingsStore.settings.setup_done) {
@@ -366,7 +373,17 @@ watch(selectedMod, (m) => {
 				</div>
 			</header>
 
-			<div class="flex-1 overflow-y-auto px-6 py-6">
+			<!-- 内容区：scrollbar-overlay 统一隐藏式细滚动条，scrollbar-gutter
+				恒预留滚动条位——模块列表加载/筛选导致溢出状态切换时滚动条出现
+				消失，无 gutter 预留则容器宽度抖动、网格内容水平跳变 /
+				Content area: scrollbar-overlay unifies the auto-hiding thin scrollbar;
+				scrollbar-gutter permanently reserves the scrollbar lane — overflow flips
+				as the module list loads or gets filtered, and without the reserved lane
+				the container width jitters, shifting grid content horizontally -->
+			<div
+				ref="listScrollEl"
+				class="flex-1 overflow-y-auto [scrollbar-gutter:stable] scrollbar-overlay px-6 py-6"
+			>
 				<div
 					v-if="store.loading && store.modules.length === 0"
 					class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3"
@@ -612,7 +629,10 @@ watch(selectedMod, (m) => {
 					</Button>
 				</div>
 
-				<div class="flex-1 overflow-y-auto">
+				<!-- 面板内容区（可滚动）：overlay 统一细滚动条风格；面板窄，不加 gutter
+					以免恒占宽度 / Panel content (scrollable): overlay unifies the thin
+					scrollbar style; no gutter in the narrow panel to avoid permanent width loss -->
+				<div ref="detailScrollEl" class="flex-1 overflow-y-auto scrollbar-overlay">
 					<div class="px-5 py-4 flex flex-col gap-5">
 						<table class="w-full text-xs border-collapse">
 							<tbody>

@@ -26,13 +26,13 @@ export interface Settings {
 	api_proxy_url: string | null;
 	/** CDN 缩略图代理地址 / CDN thumbnail proxy URL */
 	cdn_proxy_url: string | null;
-	/** Stripchat 镜像站地址 / Stripchat mirror site URL */
+	/** Stripchat 镜像站地址（推荐主机名；兼容完整 URL）/ Stripchat mirror site address (bare host recommended; full URLs accepted) */
 	sc_mirror_url: string | null;
-	/** Stripchat 镜像站协议（"https" 或 "http"）/ Mirror site scheme ("https" or "http") */
+	/** Stripchat 镜像站默认协议（"https" 或 "http"；镜像值自带协议时以自带为准）/ Default mirror site scheme ("https" or "http"; an embedded scheme in the mirror value wins) */
 	sc_mirror_scheme: string;
 	/** StripChat 浏览页专用代理（与 api_proxy_url 相互独立）/ Dedicated proxy for the StripChat browse page (independent from api_proxy_url) */
 	sc_browse_proxy_url: string | null;
-	/** StripChat 浏览页专用镜像站（与 sc_mirror_url 相互独立）/ Dedicated mirror for the StripChat browse page (independent from sc_mirror_url) */
+	/** StripChat 浏览页专用镜像站（完整 URL；与 sc_mirror_url 相互独立）/ Dedicated mirror for the StripChat browse page (full URL; independent from sc_mirror_url) */
 	sc_browse_mirror_url: string | null;
 	/** 每文件录制时长上限（秒，0 = 不限制）/ Per-file recording duration in seconds (0 = unlimited) */
 	max_recording_duration_secs: number;

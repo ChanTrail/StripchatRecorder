@@ -1,7 +1,7 @@
 FROM debian:latest AS builder
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.3" \
+      version="0.5.4" \
       description="Stripchat Recorder Docker builder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources
@@ -63,14 +63,24 @@ RUN . /root/.cargo/env && pnpm run build
 FROM debian:latest
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.3" \
+      version="0.5.4" \
       description="Stripchat Recorder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources
 
+# fontconfig + fonts-dejavu-core：contact_sheet 模块的 drawtext 时间戳叠加
+# 需要至少一个可用字体。0.5.3 之前镜像里的 apt ffmpeg 会传递带入这些包，
+# 改为 tools/ 自带 ffmpeg 后字体随镜像消失，时间码静默缺失——这里显式补齐。/
+# fontconfig + fonts-dejavu-core: the contact_sheet module's drawtext
+# timestamp overlay needs at least one usable font. Before 0.5.3 the apt
+# ffmpeg pulled these in transitively; after switching to the tools/ ffmpeg
+# they vanished from the image and timecodes silently disappeared — install
+# them explicitly here.
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
+    fontconfig \
+    fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /app/stripchat-recorder/logs \

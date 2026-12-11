@@ -36,6 +36,7 @@ const {
 	copyDir,
 	installDesktop,
 	readDesktopIdentifier,
+	withWindowsBuildToolsEnv,
 } = require("./common");
 
 // 平台标识符：优先读环境变量（跨平台 CI 交叉打包时使用），否则按当前宿主机推导。
@@ -115,7 +116,7 @@ for (const variant of variants) {
 	console.log(`  → pnpm exec tauri build${args || " (default)"}`);
 	run(`pnpm exec tauri build${args}`, {
 		cwd: DESKTOP,
-		env: { ...process.env, CARGO_TARGET_DIR: DESKTOP_TARGET },
+		env: withWindowsBuildToolsEnv({ CARGO_TARGET_DIR: DESKTOP_TARGET }),
 	});
 
 	// --no-bundle 变体构建后立即收集裸二进制到 build/desktop/portable/

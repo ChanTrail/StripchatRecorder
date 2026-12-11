@@ -1,6 +1,6 @@
 {
 	"productName": "StripchatRecorder",
-	"version": "0.5.3",
+	"version": "0.5.4",
 	"identifier": "com.chantrail.stripchat-recorder",
 	"build": {
 		"beforeDevCommand": "pnpm run dev",
