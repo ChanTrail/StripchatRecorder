@@ -3,6 +3,7 @@
 //! Live-status queries and HLS playlist retrieval (v1/v2 broadcasts,
 //! _auto.m3u8 racing, Mouflon parameter matching).
 
+use super::mouflon::remember_master_mouflon_pairs;
 use super::{BROADCAST_GONE_DESCRIPTIONS, CDN_TLDS, StreamInfo, StripchatApi, is_api_error_body};
 use crate::core::error::{AppError, Result};
 
@@ -406,8 +407,8 @@ impl StripchatApi {
 	/// 首选编码按向下回退链尝试（AV1→H265→h264）：仅当服务端没给所求编码的
 	/// 变体（CODECS 声明不含该编码族）时降一级重拉，末位兜底接受任何结果；
 	/// 拉取失败是纯粹的拉取失败，直接报错不降级。若 playlist 包含 Mouflon 加密
-	/// 参数，则按用户配置
-	/// 的 Mouflon Keys 顺序逐一比对，取第一个匹配的 pkey 对应的 psch 拼入 URL。
+	/// 参数，则按 master 声明顺序选择第一个本地有可解密材料的 pkey（空白 pdkey
+	/// 占位不算），并把对应 psch 拼入 URL。
 	///
 	/// Get the HLS playlist URL for a streamer.
 	/// Races all CDN TLDs for `{model_id}_auto.m3u8` and selects a stream using the configured resolution preference.
@@ -415,8 +416,8 @@ impl StripchatApi {
 	/// server doesn't hand back variants of the requested codec (the CODECS declaration lacks that
 	/// family) does the chain step down and retry; the last step accepts whatever it gets. A fetch
 	/// failure is a plain fetch failure and propagates without stepping down. If the playlist
-	/// contains Mouflon encryption parameters, iterates through the
-	/// user-configured Mouflon Keys in order and uses the first matching pkey's psch in the URL.
+	/// contains Mouflon encryption parameters, uses the first advertised pkey that has usable
+	/// local key material (blank pdkey placeholders do not count).
 	pub async fn get_playlist_url(&self, username: &str, model_id: i64) -> Result<String> {
 		// VIDEO_CODECS 按升序排列（h264/H265/AV1），回退链 = 首选 + 其下所有编码
 		// VIDEO_CODECS is ordered ascending (h264/H265/AV1); the chain is the
@@ -467,13 +468,21 @@ impl StripchatApi {
 		let (url, mouflon_pairs) =
 			parsed.ok_or_else(|| AppError::StreamOffline(username.to_string()))?;
 
-		// 若存在 Mouflon 加密参数，则遍历用户配置的 keys，取第一个匹配的
-		// If Mouflon encryption parameters exist, iterate user-configured keys and use the first match
+		// 记录 master 声明的完整 pkey 列表：即使本次选择了已有密钥的 pkey，
+		// 录制/转发轮询仍可对列表中其余本地缺失的 pkey 做机会性恢复。
+		// Record the complete pkey list advertised by the master playlist: even when
+		// this round selects a pkey that already has key material, recording/relay
+		// polling can still opportunistically recover the other locally missing pkeys.
+		remember_master_mouflon_pairs(&url, &mouflon_pairs);
+
+		// 若存在 Mouflon 加密参数，则选择第一个本地有可解密材料的 pkey
+		// If Mouflon encryption parameters exist, select the first pkey with locally decryptable material
 		let final_url = if mouflon_pairs.is_empty() {
 			url
 		} else {
-			// 按 mouflon_pairs 顺序遍历，找到第一个在用户 keys 中存在的 pkey
-			// Iterate mouflon_pairs in order, find the first pkey present in user keys
+			// 空白 pdkey 占位不等于可用密钥；keystream 或非空 pdkey 才算可解密。
+			// A blank pdkey placeholder is not usable key material; only a keystream
+			// or a non-empty pdkey counts as decryptable.
 			let matched = mouflon_pairs
 				.iter()
 				.find(|(_, pkey)| self.mouflon_keys.contains(pkey.as_str()));

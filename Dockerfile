@@ -1,7 +1,7 @@
 FROM debian:latest AS builder
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.4" \
+      version="0.5.5" \
       description="Stripchat Recorder Docker builder"
 
 RUN apt-get update && apt-get install -y \
@@ -44,7 +44,7 @@ RUN . /root/.cargo/env && pnpm run build
 FROM debian:latest
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.4" \
+      version="0.5.5" \
       description="Stripchat Recorder"
 
 # fontconfig + fonts-dejavu-core：contact_sheet 模块的 drawtext 时间戳叠加

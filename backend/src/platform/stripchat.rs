@@ -23,6 +23,7 @@
 //! - [`api`]：API 请求通道与 cam/user-ids/浏览列表端点 / API plumbing and cam/user-ids/browse endpoints
 //! - [`stream`]：直播状态查询与播放列表获取 / live-status queries and playlist retrieval
 //! - [`cdn`]：CDN 直取 + 多 TLD/ECH 兜底竞速下载 / CDN direct fetch + multi-TLD/ECH fallback racing
+//! - [`mouflon`]：未知 keystream 的在线已知明文恢复 / online known-plaintext recovery of unknown keystreams
 
 use crate::core::error::Result;
 use crate::recording::hls::MouflonKeys;
@@ -34,8 +35,11 @@ use std::time::Duration;
 mod api;
 mod cdn;
 mod mirror;
+mod mouflon;
 pub(crate) mod net;
 mod stream;
+
+pub use mouflon::RecoveredMouflonKeystream;
 
 /// 请求 Referer 头 / Request Referer header
 const REFERER: &str = "https://stripchat.com/";

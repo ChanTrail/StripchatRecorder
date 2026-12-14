@@ -48,6 +48,20 @@ pub fn encode_keystream_hex(bytes: &[u8]) -> String {
 	bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// 从已知明文 pdkey 派生完整 Mouflon keystream（`SHA-256(pdkey)`，32 字节）。
+/// 空 pdkey 没有可用密钥材料，返回 `None`——这同时避免把空字符串当成合法密钥。
+///
+/// Derive the complete Mouflon keystream from a known plaintext pdkey
+/// (`SHA-256(pdkey)`, 32 bytes). An empty pdkey has no usable key material and
+/// returns `None` — this also prevents an empty string from acting as a key.
+///
+/// Params：
+/// - `pdkey` (`&str`)：已知明文 pdkey / Known plaintext pdkey
+pub fn derive_keystream_from_pdkey(pdkey: &str) -> Option<Vec<u8>> {
+	let pdkey = pdkey.trim();
+	(!pdkey.is_empty()).then(|| Sha256::digest(pdkey.as_bytes()).to_vec())
+}
+
 /// 解密 Mouflon 加密分片 URL 所需的全部密钥材料，按 pkey 索引。
 ///
 /// 一个 pkey 可以有两种形式的密钥，解密时取其一：
@@ -73,18 +87,32 @@ pub struct MouflonKeys {
 }
 
 impl MouflonKeys {
-	/// 该 pkey 是否有可用的密钥材料（pdkey 或 keystream）。
-	/// Whether this pkey has usable key material (a pdkey or a keystream).
+	/// 该 pkey 是否有可用的密钥材料（非空 pdkey 或 keystream）。
+	/// Whether this pkey has usable key material (a non-empty pdkey or a keystream).
+	///
+	/// Params：
+	/// - `pkey` (`&str`)：要检查的 pkey / pkey to inspect
 	pub fn contains(&self, pkey: &str) -> bool {
-		self.pdkeys.contains_key(pkey) || self.keystreams.get(pkey).is_some_and(|ks| !ks.is_empty())
+		self.pdkeys
+			.get(pkey)
+			.is_some_and(|pdkey| !pdkey.trim().is_empty())
+			|| self.keystreams.get(pkey).is_some_and(|ks| !ks.is_empty())
 	}
 
-	/// 该 pkey 用于解密的密钥流：有 pdkey 时为 `SHA-256(pdkey)`，否则为 keystream；都没有返回 `None`。
-	/// The key stream used to decrypt for this pkey: `SHA-256(pdkey)` when a pdkey exists,
-	/// otherwise the keystream; `None` when neither exists.
+	/// 该 pkey 用于解密的密钥流：有非空 pdkey 时为 `SHA-256(pdkey)`，否则为 keystream；
+	/// 都没有返回 `None`。
+	/// The key stream used to decrypt for this pkey: `SHA-256(pdkey)` when a non-empty
+	/// pdkey exists, otherwise the keystream; `None` when neither exists.
+	///
+	/// Params：
+	/// - `pkey` (`&str`)：要取密钥流的 pkey / pkey whose key stream is needed
 	pub fn key_stream(&self, pkey: &str) -> Option<Vec<u8>> {
-		if let Some(pdkey) = self.pdkeys.get(pkey) {
-			return Some(Sha256::digest(pdkey.as_bytes()).to_vec());
+		if let Some(keystream) = self
+			.pdkeys
+			.get(pkey)
+			.and_then(|pdkey| derive_keystream_from_pdkey(pdkey))
+		{
+			return Some(keystream);
 		}
 		self.keystreams
 			.get(pkey)

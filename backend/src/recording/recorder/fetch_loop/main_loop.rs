@@ -338,6 +338,7 @@ impl RecorderManager {
 					&current_playlist_url,
 					&url_prefix,
 					&mouflon_keys,
+					self.state.as_ref(),
 					username,
 					session_dir,
 					&mut downloaded_sequences,

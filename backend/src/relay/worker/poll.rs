@@ -60,6 +60,8 @@ impl std::fmt::Display for PollError {
 /// - `username` (`&str`)：主播用户名（日志用）/ Streamer username (for logging)
 /// - `playlist_url` (`&str`)：当前清单 URL / Current playlist URL
 /// - `url_prefix` (`&str`)：解析清单相对路径的 URL 前缀 / URL prefix for resolving relative playlist paths
+/// - `app_state` (`&AppState`)：应用状态（持久化在线恢复的 keystream） /
+///   Application state (persists online-recovered keystreams)
 /// - `fmp4_tx` (`&mpsc::Sender<Vec<u8>>`)：converter stdin 喂入通道 / Feeding channel towards converter stdin
 /// - `downloaded` (`&mut HashSet<u32>`)：已处理分片序号集合（含跳过标记）/
 ///   Set of handled segment sequences (including skip marks)
@@ -72,6 +74,7 @@ pub(super) async fn poll_and_feed(
 	username: &str,
 	playlist_url: &str,
 	url_prefix: &str,
+	app_state: &AppState,
 	fmp4_tx: &mpsc::Sender<Vec<u8>>,
 	downloaded: &mut HashSet<u32>,
 	init_data: &mut Option<Vec<u8>>,
@@ -84,7 +87,72 @@ pub(super) async fn poll_and_feed(
 		.await
 		.map_err(|e| PollError::Transient(e.to_string()))?;
 
-	let segments = parse_playlist(&playlist_text, url_prefix, mouflon_keys)
+	// 未知 pkey 在线恢复：覆盖 `_auto.m3u8` 最近声明但本地缺少可用密钥的
+	// pkey；恢复结果立即参与本次解析并持久化，失败不改变原有喂流流程（仍按
+	// 既有失败/跳过分片语义处理）。
+	// Online recovery of unknown pkeys covers entries recently advertised by
+	// `_auto.m3u8` for which local usable key material is missing; recovered
+	// results participate in this parse immediately and are persisted. Failure does
+	// not alter the existing feed flow (segments still follow the existing
+	// failure/skip semantics).
+	let mut effective_mouflon_keys = mouflon_keys.clone();
+	for recovered in api
+		.recover_master_missing_mouflon_keystreams(playlist_url, &playlist_text)
+		.await
+	{
+		match app_state.store_recovered_mouflon_keystream(&recovered.pkey, &recovered.keystream) {
+			Ok(true) => {
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), recovered.keystream.clone());
+			}
+			Ok(false) => {
+				// 持久化判定已有值更合适（例如并发会话先写入了更长 keystream）时，
+				// 以最新持久化值为准，避免本轮继续使用冲突结果。
+				// When persistence decides an existing value is preferable (for
+				// example, another session already wrote a longer keystream), use
+				// the latest persisted value instead of the conflicting result.
+				let authoritative = app_state
+					.get_mouflon_keys()
+					.key_stream(&recovered.pkey)
+					.unwrap_or_else(|| recovered.keystream.clone());
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), authoritative);
+			}
+			Err(error) => {
+				// 写盘失败不浪费已经验证过的恢复结果，本轮仍可用它解密；冷却会
+				// 防止下一轮立刻重复拉取参照清单。
+				// Do not waste an already verified recovery on a save failure; it can
+				// still decrypt this round, while the cooldown prevents another
+				// immediate reference fetch on the next poll.
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), recovered.keystream.clone());
+				tracing::warn!(
+					"{}",
+					crate::tl!(
+						"stripchat.mouflonKpaPersistFailed",
+						pkey = recovered.pkey,
+						error = error.to_string()
+					)
+				);
+				continue;
+			}
+		}
+		tracing::info!(
+			"{}",
+			crate::tl!(
+				"stripchat.mouflonKpaRecovered",
+				pkey = recovered.pkey,
+				referencePkey = recovered.reference_pkey,
+				sequence = recovered.sequence,
+				bytes = recovered.keystream.len()
+			)
+		);
+	}
+
+	let segments = parse_playlist(&playlist_text, url_prefix, &effective_mouflon_keys)
 		.map_err(|e| PollError::Transient(e.to_string()))?;
 
 	let new_init_url: Option<String> = segments.iter().find_map(|s| s.init_url.clone());

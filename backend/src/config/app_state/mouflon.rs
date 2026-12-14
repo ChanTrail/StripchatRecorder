@@ -7,7 +7,9 @@ use super::{AppState, MouflonKeysStore};
 use crate::core::error::{AppError, Result};
 use crate::ech::EchClients;
 use crate::platform::stripchat::net::{format_send_error, https_host};
-use crate::recording::hls::{MouflonKeys, encode_keystream_hex, parse_keystream_hex};
+use crate::recording::hls::{
+	MIN_KEYSTREAM_BYTES, MouflonKeys, encode_keystream_hex, parse_keystream_hex,
+};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -79,6 +81,64 @@ impl AppState {
 		data.mouflon_keys.manual_updated_at = Some(chrono::Local::now().to_rfc3339());
 		drop(data);
 		self.save()
+	}
+
+	/// 持久化一次从 HLS 清单在线恢复出的 keystream。已有等长或更长的合法 keystream
+	/// 不覆盖；更短的已有值只有确认是新值前缀时才扩展，避免覆盖冲突的手动配置。
+	/// 该操作不修改手动更新时间戳。
+	///
+	/// Persist a keystream recovered online from HLS playlists. An existing valid
+	/// keystream of equal or greater length is not overwritten; a shorter existing
+	/// value is extended only when it is confirmed to be a prefix of the new value,
+	/// so conflicting manual configuration is not overwritten. This operation does
+	/// not change the manual-update timestamp.
+	///
+	/// Params：
+	/// - `pkey` (`&str`)：恢复出的目标 pkey / Target pkey recovered
+	/// - `keystream` (`&[u8]`)：恢复出的 keystream 前缀 / Recovered key-stream prefix
+	pub fn store_recovered_mouflon_keystream(&self, pkey: &str, keystream: &[u8]) -> Result<bool> {
+		let pkey = pkey.trim();
+		if pkey.is_empty() {
+			return Err(AppError::Other("pkey is required".to_string()));
+		}
+		if keystream.len() < MIN_KEYSTREAM_BYTES {
+			return Err(AppError::Other(format!(
+				"Recovered keystream must be at least {} bytes, got {}",
+				MIN_KEYSTREAM_BYTES,
+				keystream.len()
+			)));
+		}
+
+		let mut data = self.data.write();
+		if data
+			.mouflon_keys
+			.keys
+			.get(pkey)
+			.is_some_and(|pdkey| !pdkey.trim().is_empty())
+		{
+			// 已有非空 pdkey 时动态派生完整 keystream，无需保存恢复出的前缀。
+			// With a non-empty pdkey, the complete keystream is derived dynamically,
+			// so there is no need to persist a recovered prefix.
+			return Ok(false);
+		}
+		let should_update = match data
+			.mouflon_keys
+			.keystreams
+			.get(pkey)
+			.and_then(|existing| parse_keystream_hex(existing).ok())
+		{
+			Some(existing) => existing.len() < keystream.len() && keystream.starts_with(&existing),
+			None => true,
+		};
+		if !should_update {
+			return Ok(false);
+		}
+		data.mouflon_keys
+			.keystreams
+			.insert(pkey.to_string(), encode_keystream_hex(keystream));
+		drop(data);
+		self.save()?;
+		Ok(true)
 	}
 
 	/// 从 Cloudflare Worker 同步 Mouflon 密钥（pdkey 表与 keystream 表）。

@@ -17,6 +17,7 @@
 
 use super::init_cache::{InitCache, prefetch_init};
 use super::segment::{SegReport, SegTimeline, spawn_segment_job};
+use crate::config::app_state::AppState;
 use crate::core::error::Result;
 use crate::platform::stripchat::StripchatApi;
 use crate::recording::hls::{MouflonKeys, parse_playlist};
@@ -95,6 +96,8 @@ pub(super) struct WindowTrack {
 /// - `playlist_url` (`&str`)：当前媒体清单 URL / current media playlist URL
 /// - `url_prefix` (`&str`)：相对分片 URL 的拼接前缀 / resolution prefix for relative segment URLs
 /// - `mouflon_keys` (`&MouflonKeys`)：Mouflon 密钥集 / Mouflon key set
+/// - `app_state` (`&AppState`)：应用状态（持久化在线恢复的 keystream） /
+///   Application state (persists online-recovered keystreams)
 /// - `username` (`&str`)：主播用户名 / streamer username
 /// - `session_dir` (`&std::path::Path`)：当前会话目录 / current session directory
 /// - `downloaded_sequences` (`&mut HashSet<u32>`)：跨轮"已处理"序号集合（含失败预标记与缺口标记）/
@@ -114,6 +117,7 @@ pub(super) async fn poll_once(
 	playlist_url: &str,
 	url_prefix: &str,
 	mouflon_keys: &MouflonKeys,
+	app_state: &AppState,
 	username: &str,
 	session_dir: &std::path::Path,
 	downloaded_sequences: &mut HashSet<u32>,
@@ -142,7 +146,72 @@ pub(super) async fn poll_once(
 		}
 		None => api.fetch_playlist(playlist_url).await?,
 	};
-	let segments = parse_playlist(&playlist, url_prefix, mouflon_keys)?;
+
+	// 未知 pkey 在线恢复：以 `_auto.m3u8` 最近声明的完整 pkey 列表为准，只要
+	// 本地缺少可用密钥且存在非空 pdkey 参照，就机会性拉取目标/参照清单；恢复结果
+	// 立即参与本次解析并持久化，下一轮 API 快照会自然接管。
+	// Online recovery for unknown pkeys: using the complete pkey list most recently
+	// advertised by `_auto.m3u8`, target/reference playlists are opportunistically
+	// fetched whenever local usable key material is missing and a non-empty pdkey
+	// reference exists. Recovered keys participate in this parse immediately and are
+	// persisted, so the next API snapshot naturally takes over.
+	let mut effective_mouflon_keys = mouflon_keys.clone();
+	for recovered in api
+		.recover_master_missing_mouflon_keystreams(playlist_url, &playlist)
+		.await
+	{
+		match app_state.store_recovered_mouflon_keystream(&recovered.pkey, &recovered.keystream) {
+			Ok(true) => {
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), recovered.keystream.clone());
+			}
+			Ok(false) => {
+				// 持久化判定已有值更合适（例如并发会话先写入了更长 keystream）时，
+				// 以最新持久化值为准，避免本轮继续使用冲突结果。
+				// When persistence decides an existing value is preferable (for
+				// example, another session already wrote a longer keystream), use
+				// the latest persisted value instead of the conflicting result.
+				let authoritative = app_state
+					.get_mouflon_keys()
+					.key_stream(&recovered.pkey)
+					.unwrap_or_else(|| recovered.keystream.clone());
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), authoritative);
+			}
+			Err(error) => {
+				// 写盘失败不浪费已经验证过的恢复结果，本轮仍可用它解密；冷却会
+				// 防止下一轮立刻重复拉取参照清单。
+				// Do not waste an already verified recovery on a save failure; it can
+				// still decrypt this round, while the cooldown prevents another
+				// immediate reference fetch on the next poll.
+				effective_mouflon_keys
+					.keystreams
+					.insert(recovered.pkey.clone(), recovered.keystream.clone());
+				tracing::warn!(
+					"{}",
+					crate::tl!(
+						"stripchat.mouflonKpaPersistFailed",
+						pkey = recovered.pkey,
+						error = error.to_string()
+					)
+				);
+				continue;
+			}
+		}
+		tracing::info!(
+			"{}",
+			crate::tl!(
+				"stripchat.mouflonKpaRecovered",
+				pkey = recovered.pkey,
+				referencePkey = recovered.reference_pkey,
+				sequence = recovered.sequence,
+				bytes = recovered.keystream.len()
+			)
+		);
+	}
+	let segments = parse_playlist(&playlist, url_prefix, &effective_mouflon_keys)?;
 
 	// 清单滑窗缺口检测——两条路径：
 	//

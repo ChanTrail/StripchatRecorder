@@ -352,6 +352,7 @@ pub(super) async fn feed_live(
 			username,
 			&current_url,
 			&url_prefix,
+			app_state,
 			&conv_in_tx,
 			&mut downloaded,
 			&mut init_data,

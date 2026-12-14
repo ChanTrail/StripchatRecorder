@@ -259,7 +259,9 @@
 		"autoM3u8TldSuccess": "auto.m3u8 通过 CDN TLD 获取成功：{tld}",
 		"autoM3u8Failed": "auto.m3u8 获取所有 CDN TLD 均失败 [{url}]：{error}",
 		"usingUrl": "使用 URL：{url}",
-		"codecFallback": "{username}：播放列表不含 {codec} 变体，向下回退尝试"
+		"codecFallback": "{username}：播放列表不含 {codec} 变体，向下回退尝试",
+		"mouflonKpaRecovered": "已通过 {referencePkey} 在序号 {sequence} 恢复 {pkey} 的 Mouflon keystream（{bytes} 字节）",
+		"mouflonKpaPersistFailed": "持久化 {pkey} 的已恢复 Mouflon keystream 失败：{error}"
 	},
 	"community": {
 		"downloading": "正在下载模块 {id} v{version}...",

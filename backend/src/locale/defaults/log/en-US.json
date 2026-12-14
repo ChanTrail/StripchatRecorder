@@ -259,7 +259,9 @@
 		"autoM3u8TldSuccess": "auto.m3u8 via CDN TLD: {tld}",
 		"autoM3u8Failed": "auto.m3u8 fetch failed [{url}]: {error}",
 		"usingUrl": "Using the URL: {url}",
-		"codecFallback": "{username}: playlist offers no {codec} variants, trying the next codec down"
+		"codecFallback": "{username}: playlist offers no {codec} variants, trying the next codec down",
+		"mouflonKpaRecovered": "Recovered Mouflon keystream for {pkey} via {referencePkey} at sequence {sequence} ({bytes} bytes)",
+		"mouflonKpaPersistFailed": "Failed to persist recovered Mouflon keystream for {pkey}: {error}"
 	},
 	"community": {
 		"downloading": "Downloading module {id} v{version}...",
