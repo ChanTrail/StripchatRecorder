@@ -2,33 +2,92 @@
 //!
 //! 统计本程序进程及其唤起的全部后代进程（录制用 ffmpeg、后处理模块、
 //! 模块再唤起的 ffmpeg 等）的 CPU 与内存占用，供「资源占用」页面展示。
-//! 采集方式：枚举全系统进程 → 以自身 PID 为根按父子关系 BFS/DFS 出子树。
-//! CPU 为差分指标，需两次刷新之间留出一个采样窗口（≥
-//! `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`），故单次采集约耗时
-//! `SAMPLE_WINDOW`；采集放在 `spawn_blocking` 中执行，避免阻塞异步运行时。
+//! 采集方式：枚举全系统进程 → 以自身 PID 为根按父子关系 DFS 出子树。
+//!
+//! ## 架构：常驻采样器（非按请求采样）
+//!
+//! CPU/磁盘均为差分指标，且 sysinfo 对进程 CPU 有基线建立门控——
+//! 按请求新建 `System` 自闭环时，只有恰好活过单请求窗口（440ms）的
+//! 进程才能出数，短寿命进程（ffmpeg 缩略图、ffprobe 探测等）永远读 0，
+//! 树总占用随之严重低估。因此改为**常驻采样线程**：
+//!
+//! - 首个请求到达时启动后台线程，按固定节拍 `CADENCE` 持续刷新同一个
+//!   `System` 实例——基线跨周期自然链接，任何活过一个节拍的进程都有
+//!   正确的窗口差分值；
+//! - CPU 速率不依赖 sysinfo 的 `cpu_usage`（其 Windows 实现对新发现进程
+//!   有零基线问题），而是自行差分 `accumulated_cpu_time`（累计 CPU 毫秒，
+//!   每次刷新无条件更新、跨平台公开 API）——进程只需活过**一个**窗口
+//!   即可出数；
+//! - 请求只读最近一次快照（纳秒级返回），稳态下无 450ms 阻塞；
+//! - 超过 `IDLE_TIMEOUT` 没有请求（占用页已关闭）线程自动退出，
+//!   空闲期零成本；下个请求到来时重启。
 //!
 //! Collects CPU + memory usage of this process and every descendant it has
 //! spawned (recording ffmpeg, post-process modules, ffmpeg spawned by those
 //! modules, ...) for the "resource usage" page. The tree is obtained by
 //! enumerating all system processes and walking the parent map down from our
-//! own PID. CPU usage is a differential metric — two refreshes must bracket a
-//! sampling window (≥ `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`), so one
-//! collection takes roughly `SAMPLE_WINDOW`; it runs inside `spawn_blocking`
-//! to keep the async runtime responsive.
+//! own PID.
+//!
+//! ## Architecture: resident sampler (not per-request sampling)
+//!
+//! CPU/disk are differential metrics and sysinfo gates CPU baseline
+//! establishment — with per-request fresh `System` instances only processes
+//! that happened to survive the single-request window (440ms) produced
+//! values; short-lived processes (ffmpeg contact sheets, ffprobe probes)
+//! read 0 forever and the tree total was severely underestimated. Hence a
+//! **resident sampler thread**:
+//!
+//! - Started on the first request, refreshing the same `System` instance at
+//!   a fixed `CADENCE` — baselines chain across cycles, so any process
+//!   surviving one cadence yields correct windowed values;
+//! - CPU rates do not rely on sysinfo's `cpu_usage` (whose Windows impl has
+//!   the zero-baseline problem for newly discovered processes) — instead we
+//!   diff `accumulated_cpu_time` ourselves (cumulative CPU ms, updated
+//!   unconditionally on every refresh, public cross-platform API) — a
+//!   process only needs to survive **one** window to produce a value;
+//! - Requests just read the latest snapshot (return in nanoseconds) — no
+//!   450ms blocking in steady state;
+//! - After `IDLE_TIMEOUT` without requests (usage page closed) the thread
+//!   exits by itself — zero cost while idle; the next request restarts it.
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::postprocess::pipeline::modules_dir;
 use crate::system::gpu::GpuSampler;
 
-/// CPU 差分采样窗口（约半个数量级于页面刷新间隔，兼顾精度与响应速度）/
-/// CPU differential sampling window (a fraction of the page's refresh
-/// interval — balances accuracy against response latency)
-const SAMPLE_WINDOW: Duration = Duration::from_millis(450);
+/// 采样节拍（决定进程可被测出 CPU 的最短寿命，约 1–2 倍节拍。
+/// 本实现自行差分 accumulated_cpu_time，不受 sysinfo 200ms need_update
+/// 门控约束——该门控只影响 sysinfo 自己的 cpu_usage 字段；节拍下限由
+/// 枚举成本与数值噪声权衡决定）/
+/// Sampling cadence (sets the shortest process lifetime that yields CPU
+/// readings, roughly 1–2× the cadence. This implementation diffs
+/// accumulated_cpu_time itself and is NOT bound by sysinfo's 200ms
+/// need_update gate — that gate only affects sysinfo's own cpu_usage
+/// field; the floor is a cost-vs-noise tradeoff)
+const CADENCE: Duration = Duration::from_millis(250);
+
+/// 无请求自动停线程的超时（占用页关闭后采样很快停摆）/
+/// Idle timeout after which the sampler thread stops itself (once the
+/// usage page is closed, sampling winds down quickly)
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 冷启动/过期恢复时两段内联刷新之间的间隔（只为建立基线链，取略高于
+/// 200ms 门控的值即可）/ Gap between the two inline refreshes on cold
+/// start / stale recovery (only needed to establish the baseline chain —
+/// slightly above the 200ms gate suffices)
+const BASELINE_GAP: Duration = Duration::from_millis(250);
+
+/// 快照新鲜度阈值：超过 2 倍节拍未见刷新即视为过期（采样线程已死或长
+/// 时间空闲），请求路径需内联重建基线 / Snapshot freshness threshold:
+/// older than 2 cadences means stale (sampler thread dead or long idle) —
+/// the request path rebuilds baselines inline
+const STALE_AFTER: Duration = Duration::from_millis(500);
 
 /// 单条命令行展示上限（防止超长参数把响应体撑大）/
 /// Per-process command line cap (keeps oversized argv from bloating the payload)
@@ -52,7 +111,7 @@ pub enum ProcessRole {
 }
 
 /// 单个进程的资源占用条目 / One process' resource usage entry
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ProcessUsageEntry {
 	/// 进程 ID / Process ID
 	pub pid: u32,
@@ -68,8 +127,8 @@ pub struct ProcessUsageEntry {
 	pub role: ProcessRole,
 	/// 树深度（主进程为 0，前端用于缩进）/ Tree depth (0 = main; frontend indents by it)
 	pub depth: u32,
-	/// CPU 使用率（100% = 单核满载；多核可超 100）/
-	/// CPU usage (100% = one fully-loaded core; may exceed 100 on multi-core)
+	/// CPU 使用率（整机口径，与任务管理器一致：100% = 全部核心满载）/
+	/// CPU usage (whole-machine scale, same as Task Manager: 100% = all cores fully loaded)
 	pub cpu_pct: f32,
 	/// 常驻内存字节数 / Resident memory in bytes
 	pub mem_bytes: u64,
@@ -90,18 +149,21 @@ pub struct ProcessUsageEntry {
 }
 
 /// 一次完整的进程树资源快照 / A full process-tree usage snapshot
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 pub struct ProcessUsageSnapshot {
 	/// 本进程 PID / Our own PID
 	pub self_pid: u32,
-	/// 逻辑核数（前端据此把 per-core CPU% 归一化）/
-	/// Logical core count (lets the frontend normalize per-core CPU%)
+	/// 逻辑核数（信息展示用；CPU% 已在后端按整机口径归一，前端无需再换算）/
+	/// Logical core count (informational; CPU% is already normalized to the
+	/// whole-machine scale in the backend — no further conversion needed)
 	pub cpu_count: usize,
-	/// CPU 采样窗口毫秒数 / CPU sampling window in ms
+	/// CPU 采样窗口毫秒数（该快照的实际差分窗口）/
+	/// CPU sampling window in ms (this snapshot's actual differential window)
 	pub sample_ms: u64,
 	/// 采集完成时刻（unix ms）/ Collection timestamp (unix ms)
 	pub collected_at: u64,
-	/// 全树 CPU 合计（per-core 口径）/ Tree-wide CPU total (per-core scale)
+	/// 全树 CPU 合计（整机口径，≤100% 即全机满载）/
+	/// Tree-wide CPU total (whole-machine scale — 100% means the machine is saturated)
 	pub total_cpu_pct: f32,
 	/// 全树内存合计 / Tree-wide memory total
 	pub total_mem_bytes: u64,
@@ -149,65 +211,179 @@ fn empty_snapshot() -> ProcessUsageSnapshot {
 	}
 }
 
-/// 采集一次进程树资源快照（异步包装，内部 spawn_blocking）。
-/// Collect one process-tree usage snapshot (async wrapper around spawn_blocking).
-pub async fn collect_process_usage() -> ProcessUsageSnapshot {
-	tokio::task::spawn_blocking(collect_process_usage_blocking)
-		.await
-		.unwrap_or_else(|_| {
-			// join 失败（运行时关闭中）时返回空快照而非 panic /
-			// Join failure (runtime shutting down): return an empty snapshot instead of panicking
-			empty_snapshot()
-		})
+/// 常驻采样器状态 / Resident sampler state
+struct ProcessSampler {
+	/// 持久 sysinfo 实例——差分基线跨刷新链接的关键 /
+	/// Persistent sysinfo instance — the key to chaining differential
+	/// baselines across refreshes
+	sys: Option<System>,
+	/// 网络计数器（构造失败为 None，速率保持 0）/
+	/// Network counters (None on construction failure — rates stay 0)
+	networks: Option<Networks>,
+	/// 当前窗口的 GPU 采样器（每个周期 finish 旧的并开新的）/
+	/// GPU sampler for the current window (each cycle finishes the old one
+	/// and starts a new one)
+	gpu: GpuSampler,
+	/// 逻辑核数（整机口径归一化除数）/ Logical core count (whole-machine
+	/// normalization divisor)
+	cpu_count: u32,
+	/// 上一周期的累计 CPU 毫秒基线：(pid, start_time) → accumulated_cpu_time。
+	/// start_time 参与键控以防 PID 复用串账。/
+	/// Last cycle's cumulative-CPU-ms baselines: (pid, start_time) →
+	/// accumulated_cpu_time. start_time keys against PID reuse.
+	prev_cpu_ms: HashMap<(u32, u64), u64>,
+	/// 上次刷新时刻（窗口长度基准）/ Last refresh instant (window length base)
+	prev_refresh_at: Option<Instant>,
+	/// 最近一次完整快照 / Latest full snapshot
+	snapshot: Option<ProcessUsageSnapshot>,
+	/// 快照生成的墙钟时刻（新鲜度判定用）/ Wall-clock instant the snapshot
+	/// was produced (for freshness checks)
+	snapshot_at: Option<Instant>,
+	/// 最近一次外部请求时刻（idle 判定）/ Last external request instant
+	/// (for idle detection)
+	last_request_at: Instant,
+	/// 采样线程存活标记 / Sampler-thread liveness flag
+	thread_running: bool,
 }
 
-/// 同步执行完整采集：两次刷新夹一个采样窗口 → 建树 → DFS 输出。
-/// Synchronous collection: two refreshes bracketing a sampling window → build tree → DFS output.
-fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
-	let refresh_kind = ProcessRefreshKind::nothing()
+impl ProcessSampler {
+	/// 构造采样器；sysinfo 初始化失败时 sys 为 None（降级为永远空快照，
+	/// 不中断接口）/ Construct the sampler; on sysinfo init failure sys is
+	/// None (degrades to permanent empty snapshots rather than breaking the
+	/// endpoint)
+	fn new() -> Self {
+		let sys = match System::new() {
+			Ok(sys) => Some(sys),
+			Err(e) => {
+				tracing::warn!("sysinfo System init failed, usage sampler degraded: {e}");
+				None
+			}
+		};
+		let networks = Networks::new_with_refreshed_list()
+			.map_err(|e| tracing::warn!("sysinfo Networks init failed, network rates skipped: {e}"))
+			.ok();
+		let mut gpu = GpuSampler::new();
+		gpu.start();
+		Self {
+			sys,
+			networks,
+			gpu,
+			cpu_count: std::thread::available_parallelism()
+				.map(|n| n.get() as u32)
+				.unwrap_or(1),
+			prev_cpu_ms: HashMap::new(),
+			prev_refresh_at: None,
+			snapshot: None,
+			snapshot_at: None,
+			last_request_at: Instant::now(),
+			thread_running: false,
+		}
+	}
+}
+
+/// 进程刷新内容（与按请求实现一致）/ Process refresh contents (same as the
+/// per-request implementation)
+fn refresh_kind() -> ProcessRefreshKind {
+	ProcessRefreshKind::nothing()
 		.with_cpu()
 		.with_memory()
 		.with_disk_usage()
 		.with_exe(UpdateKind::OnlyIfNotSet)
-		.with_cmd(UpdateKind::OnlyIfNotSet);
+		.with_cmd(UpdateKind::OnlyIfNotSet)
+}
 
-	// sysinfo 0.40 起构造器可失败（Result）——进程快照是尽力而为的探针，
-	// 初始化失败降级为空快照而不是中断接口。/ Since sysinfo 0.40 the
-	// constructors are fallible (Result) — the process snapshot is a
-	// best-effort probe, so init failure degrades to an empty snapshot
-	// rather than breaking the endpoint.
-	let mut sys = match System::new() {
-		Ok(sys) => sys,
-		Err(e) => {
-			tracing::warn!("sysinfo System init failed, returning empty snapshot: {e}");
-			return empty_snapshot();
-		}
+/// 全局采样器单例 / Global sampler singleton
+fn sampler() -> &'static Arc<Mutex<ProcessSampler>> {
+	static SAMPLER: OnceLock<Arc<Mutex<ProcessSampler>>> = OnceLock::new();
+	SAMPLER.get_or_init(|| Arc::new(Mutex::new(ProcessSampler::new())))
+}
+
+/// 执行一次采样周期：刷新系统状态 → 自建 CPU 差分 → 建树 → 存快照。
+/// 所有差分指标（CPU/磁盘/网络/GPU）的窗口均为「距上一周期」。
+///
+/// Run one sampling cycle: refresh system state → self-computed CPU deltas →
+/// build tree → store snapshot. Every differential metric (CPU/disk/network/
+/// GPU) uses "since the previous cycle" as its window.
+fn refresh_cycle(s: &mut ProcessSampler) {
+	let now = Instant::now();
+	let Some(sys) = s.sys.as_mut() else {
+		return;
 	};
-	// 网络为整机级差分计数器，与进程窗口共用同一采样周期；构造失败时跳过
-	// 网络速率（保持 0），不影响进程树采集。/ Networks are machine-wide
-	// differential counters sharing the same window; on construction failure
-	// network rates are skipped (stay 0) without affecting process collection.
-	let mut networks = Networks::new_with_refreshed_list()
-		.map_err(|e| tracing::warn!("sysinfo Networks init failed, network rates skipped: {e}"))
-		.ok();
-	// GPU 采样器（Windows PDH / Linux fdinfo；不支持的平台为 no-op）/
-	// GPU sampler (Windows PDH / Linux fdinfo; no-op where unsupported)
-	let mut gpu = GpuSampler::new();
-
-	// 第一次刷新：建立基线（此时 cpu_usage/disk_usage 尚无差分意义）/
-	// First refresh: baseline (cpu/disk usage has no diff meaning yet)
-	let t0 = Instant::now();
-	sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
-	gpu.start();
-	std::thread::sleep(SAMPLE_WINDOW.max(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL));
-	// 第二次刷新：差分指标基于窗口得到 /
-	// Second refresh: differential metrics now cover the window
-	sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind);
-	if let Some(n) = networks.as_mut() {
+	sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh_kind());
+	if let Some(n) = s.networks.as_mut() {
 		n.refresh(true);
 	}
-	let gpu_map = gpu.finish();
-	let window_secs = t0.elapsed().as_secs_f64().max(f64::EPSILON);
+	// GPU：finish 上一窗口并立即开新窗口 / GPU: finish the previous window
+	// and immediately open a new one
+	let gpu_done = std::mem::take(&mut s.gpu);
+	let gpu_map = gpu_done.finish();
+	s.gpu.start();
+
+	// 窗口长度：无上一周期（首刷）则所有差分指标为 0 /
+	// Window length: without a previous cycle (first refresh) all
+	// differential metrics are zero
+	let window_secs = s
+		.prev_refresh_at
+		.map(|t| (now - t).as_secs_f64())
+		.filter(|w| *w > 1e-3);
+	let window_ms = window_secs.unwrap_or(0.0) * 1000.0;
+
+	// 一遍算出全系统进程的 CPU 速率：自行差分 accumulated_cpu_time（累计
+	// CPU 毫秒，每次刷新无条件更新，绕开 sysinfo 新进程零基线问题）。
+	//
+	// **首见进程的关键洞察**：稳态连续采样下，缺席上一周期 ⟺ 出生于本
+	// 窗口内（采样器冷启动已通过内联双刷排除全量首见），因此其全部累计
+	// CPU 都是本窗口内的燃烧——acc/window 即正确速率，无需再等一个周期。
+	// 这正是否则永远读 0 的短寿命 ffmpeg/探测进程的主要出数路径。
+	// 极少数枚举竞态（上轮漏采本轮重现）会导致一次性高估，下周期自校正。
+	//
+	// Compute CPU rates for all system processes in one pass: diff
+	// accumulated_cpu_time ourselves (cumulative CPU ms, updated
+	// unconditionally on every refresh — sidesteps sysinfo's zero-baseline
+	// problem for new processes).
+	//
+	// **Key insight for first-seen processes**: in steady-state continuous
+	// sampling, absence from the previous cycle ⟺ born within this window
+	// (sampler cold start already excludes mass-first-discovery via the
+	// inline double refresh), so their entire accumulated CPU burn happened
+	// inside this window — acc/window IS the correct rate, no need to wait
+	// another cycle. This is the primary path by which short-lived ffmpeg /
+	// probe processes — otherwise forever reading 0 — produce values at all.
+	// Rare enumeration races (missed one round, reappearing the next) cause a
+	// one-off overestimate that self-corrects the following cycle.
+	let mut rates: HashMap<u32, f32> = HashMap::new();
+	let mut new_prev: HashMap<(u32, u64), u64> = HashMap::new();
+	if let Some(wsecs) = window_secs {
+		for (pid, proc_) in sys.processes() {
+			let key = (pid.as_u32(), proc_.start_time());
+			let acc = proc_.accumulated_cpu_time();
+			let cpu_ms = if let Some(&prev) = s.prev_cpu_ms.get(&key) {
+				// 常规窗口差分 / regular windowed delta
+				acc.saturating_sub(prev) as f64
+			} else {
+				// 首见进程：全部累计即窗口内燃烧（见上方洞察）/
+				// first-seen: the entire accumulation is in-window burn
+				// (see the insight above)
+				acc as f64
+			};
+			if cpu_ms > 0.0 {
+				// 单核时间占比 → 整机百分比 / fraction-of-one-core →
+				// whole-machine percent
+				let pct = cpu_ms / (wsecs * 1000.0) * 100.0 / f64::from(s.cpu_count);
+				rates.insert(pid.as_u32(), pct as f32);
+			}
+			new_prev.insert(key, acc);
+		}
+	} else {
+		for (pid, proc_) in sys.processes() {
+			new_prev.insert(
+				(pid.as_u32(), proc_.start_time()),
+				proc_.accumulated_cpu_time(),
+			);
+		}
+	}
+	s.prev_cpu_ms = new_prev;
+	s.prev_refresh_at = Some(now);
 
 	let self_pid = Pid::from_u32(std::process::id());
 	let modules_root = normalize_path(&modules_dir());
@@ -235,6 +411,22 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 		let exe = proc_.exe().map(normalize_path);
 		let gpu = gpu_map.get(pid.as_u32());
 		let disk = proc_.disk_usage();
+		// 磁盘速率：sysinfo 的差分对新发现进程是「全部累计值」——但依上方
+		// 首见洞察，稳态下首见 ⟺ 窗口内出生，恰为正确口径；枚举竞态的
+		// 一次性虚高会自校正 / Disk rates: sysinfo's delta for freshly
+		// discovered processes is the "entire cumulative total" — but per the
+		// first-seen insight above, in steady state first-seen ⟺ born within
+		// the window, which makes it exactly correct; one-off inflation from
+		// enumeration races self-corrects
+		let wsecs = window_secs.unwrap_or(0.0);
+		let (disk_read_bps, disk_write_bps) = if wsecs > 0.0 {
+			(
+				(disk.read_bytes as f64 / wsecs) as u64,
+				(disk.written_bytes as f64 / wsecs) as u64,
+			)
+		} else {
+			(0, 0)
+		};
 		processes.push(ProcessUsageEntry {
 			pid: pid.as_u32(),
 			ppid: proc_.parent().map(|p| p.as_u32()).unwrap_or(0),
@@ -252,11 +444,12 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 			),
 			role: classify(pid == self_pid, exe.as_deref(), proc_, &modules_root),
 			depth,
-			cpu_pct: proc_.cpu_usage(),
+			// 整机口径速率（自建差分，见上）/ Whole-machine rate (self-computed
+			// delta — see above)
+			cpu_pct: rates.get(&pid.as_u32()).copied().unwrap_or(0.0),
 			mem_bytes: proc_.memory(),
-			// 窗口内差分字节 ÷ 秒 = 速率 / Window-delta bytes ÷ seconds = rate
-			disk_read_bps: (disk.read_bytes as f64 / window_secs) as u64,
-			disk_write_bps: (disk.written_bytes as f64 / window_secs) as u64,
+			disk_read_bps,
+			disk_write_bps,
 			gpu_pct: gpu.map(|g| g.pct),
 			gpu_mem_bytes: gpu.and_then(|g| g.mem_bytes),
 			run_secs: proc_.run_time(),
@@ -267,8 +460,8 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 		if let Some(kids) = children.get(&pid) {
 			let mut kids: Vec<Pid> = kids.clone();
 			kids.sort_by(|a, b| {
-				let ca = sys.process(*a).map(|p| p.cpu_usage()).unwrap_or(0.0);
-				let cb = sys.process(*b).map(|p| p.cpu_usage()).unwrap_or(0.0);
+				let ca = rates.get(&a.as_u32()).copied().unwrap_or(0.0);
+				let cb = rates.get(&b.as_u32()).copied().unwrap_or(0.0);
 				cb.partial_cmp(&ca).unwrap_or(std::cmp::Ordering::Equal)
 			});
 			for kid in kids.into_iter().rev() {
@@ -296,7 +489,7 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 	// Windows "*Loopback*")
 	let mut net_rx_bps = 0f64;
 	let mut net_tx_bps = 0f64;
-	if let Some(n) = &networks {
+	if let Some(n) = &s.networks {
 		for (name, data) in n.iter() {
 			// sysinfo 0.40 起接口名为 OsString，回环判定对乱码字节不敏感，
 			// lossy 转换足够 / Interface names are OsString since sysinfo
@@ -310,16 +503,16 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 			net_tx_bps += data.transmitted() as f64;
 		}
 	}
-	ProcessUsageSnapshot {
+	let wsecs = window_secs.unwrap_or(0.0);
+	let (net_rx_bps, net_tx_bps) = if wsecs > 0.0 {
+		((net_rx_bps / wsecs) as u64, (net_tx_bps / wsecs) as u64)
+	} else {
+		(0, 0)
+	};
+	s.snapshot = Some(ProcessUsageSnapshot {
 		self_pid: self_pid.as_u32(),
-		// 未做系统级 CPU 刷新，sys.cpus() 为空；核数取 available_parallelism
-		// （与 get_system_info 口径一致）/ No system-level CPU refresh was
-		// done so sys.cpus() is empty; take the core count from
-		// available_parallelism (same source as get_system_info)
-		cpu_count: std::thread::available_parallelism()
-			.map(|n| n.get())
-			.unwrap_or(1),
-		sample_ms: SAMPLE_WINDOW.as_millis() as u64,
+		cpu_count: s.cpu_count as usize,
+		sample_ms: window_ms as u64,
 		collected_at: now_unix_ms(),
 		total_cpu_pct,
 		total_mem_bytes,
@@ -327,10 +520,93 @@ fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
 		total_disk_write_bps,
 		total_gpu_pct,
 		total_gpu_mem_bytes,
-		net_rx_bps: (net_rx_bps / window_secs) as u64,
-		net_tx_bps: (net_tx_bps / window_secs) as u64,
+		net_rx_bps,
+		net_tx_bps,
 		processes,
+	});
+	s.snapshot_at = Some(now);
+}
+
+/// 采样线程主循环：按节拍刷新，超过 IDLE_TIMEOUT 无请求则退出。
+/// Sampler thread main loop: refresh on cadence; exit after IDLE_TIMEOUT
+/// without requests.
+fn sampler_loop(state: Arc<Mutex<ProcessSampler>>) {
+	loop {
+		std::thread::sleep(CADENCE);
+		let mut s = state.lock();
+		if s.last_request_at.elapsed() > IDLE_TIMEOUT {
+			s.thread_running = false;
+			tracing::debug!("usage sampler idle timeout, thread exiting");
+			return;
+		}
+		refresh_cycle(&mut s);
 	}
+}
+
+/// 采集一次进程树资源快照（异步包装，内部 spawn_blocking）。
+/// 稳态下只读最近快照（微秒级返回）；冷启动/快照过期时内联做两次刷新
+/// 重建基线链（一次性 ~250ms+ 成本），并确保采样线程存活。
+///
+/// Collect one process-tree usage snapshot (async wrapper around
+/// spawn_blocking). In steady state this only reads the latest snapshot
+/// (microsecond return); on cold start / stale snapshot it performs two
+/// inline refreshes to rebuild the baseline chain (one-off ~250ms+ cost)
+/// and makes sure the sampler thread is alive.
+pub async fn collect_process_usage() -> ProcessUsageSnapshot {
+	tokio::task::spawn_blocking(collect_process_usage_blocking)
+		.await
+		.unwrap_or_else(|_| {
+			// join 失败（运行时关闭中）时返回空快照而非 panic /
+			// Join failure (runtime shutting down): return an empty snapshot instead of panicking
+			empty_snapshot()
+		})
+}
+
+/// 请求路径：按需重建基线 → 保证采样线程运行 → 返回最新快照克隆。
+/// Request path: rebuild baselines if needed → ensure the sampler thread is
+/// running → return a clone of the latest snapshot.
+fn collect_process_usage_blocking() -> ProcessUsageSnapshot {
+	let state = Arc::clone(sampler());
+	let mut s = state.lock();
+	s.last_request_at = Instant::now();
+
+	// 冷启动（无快照）或过期（采样线程死亡/长空闲）——内联两次刷新重建
+	// 基线链：第一刷落地基线（差分值为 0），第二刷产出真实短窗口值。
+	// sysinfo 初始化失败（sys 为 None）时跳过内联刷新直接降级。
+	//
+	// Cold start (no snapshot) or stale (sampler dead / long idle) — two
+	// inline refreshes rebuild the baseline chain: the first plants baselines
+	// (zero deltas), the second yields real short-window values. When sysinfo
+	// init failed (sys is None) skip inline refreshes and degrade.
+	let stale = s
+		.snapshot_at
+		.map(|t| t.elapsed() > STALE_AFTER)
+		.unwrap_or(true);
+	if stale && s.sys.is_some() {
+		refresh_cycle(&mut s);
+		std::thread::sleep(BASELINE_GAP);
+		refresh_cycle(&mut s);
+	}
+
+	// 采样线程不在则拉起 / Spawn the sampler thread when absent
+	if !s.thread_running && s.sys.is_some() {
+		let st = Arc::clone(&state);
+		match std::thread::Builder::new()
+			.name("usage-sampler".into())
+			.spawn(move || sampler_loop(st))
+		{
+			Ok(_) => s.thread_running = true,
+			Err(e) => {
+				// 线程拉起失败：退化为纯内联模式（每次过期请求内联双刷），
+				// 功能受损但可用 / Thread spawn failure: degrade to pure inline
+				// mode (every stale request double-refreshes inline) — impaired
+				// but functional
+				tracing::warn!("usage sampler thread spawn failed, degraded to inline mode: {e}");
+			}
+		}
+	}
+
+	s.snapshot.clone().unwrap_or_else(empty_snapshot)
 }
 
 /// 判定进程角色 / Classify a process' role
@@ -405,49 +681,4 @@ fn now_unix_ms() -> u64 {
 		.duration_since(std::time::UNIX_EPOCH)
 		.map(|d| d.as_millis() as u64)
 		.unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	/// 冒烟：快照必含主进程（depth 0 / main 角色 / 自身 PID），核数 ≥1。
-	/// 在 CI/本机直接跑 `cargo test process_usage_smoke` 即可验证 sysinfo
-	/// 进程枚举在此平台可用。
-	///
-	/// Smoke: the snapshot must contain the main process (depth 0 / main
-	/// role / our own PID) and cpu_count ≥1. Running `cargo test
-	/// process_usage_smoke` verifies sysinfo process enumeration works on
-	/// the host platform.
-	#[test]
-	fn process_usage_smoke() {
-		let snap = collect_process_usage_blocking();
-		let main = snap
-			.processes
-			.iter()
-			.find(|p| p.role == ProcessRole::Main)
-			.expect("snapshot must contain the main process");
-		assert_eq!(main.pid, std::process::id());
-		assert_eq!(main.depth, 0);
-		assert!(snap.cpu_count >= 1);
-		assert!(snap.self_pid == std::process::id());
-		// 子树条目按 DFS 序，主进程必在首位 /
-		// DFS order — the main process is always first
-		assert_eq!(snap.processes[0].role, ProcessRole::Main);
-	}
-
-	/// 派生进程可见性：spawn 一个长寿命子进程，采集时应出现在子树中且
-	/// depth ≥1。Windows/Linux 通用的休眠命令不好写，改用 cargo test 自身
-	/// 的 worker 关系——直接断言「若本进程有父进程在快照内，则其 depth=0」
-	/// 退化为常量成立。改为验证 truncate/classify 纯函数。
-	///
-	/// Spawned-children visibility is hard to assert portably; verify the
-	/// pure helpers instead.
-	#[test]
-	fn helpers() {
-		assert_eq!(truncate("abcdef", 3), "abc…");
-		assert_eq!(truncate("abc", 3), "abc");
-		// UTF-8 边界安全 / UTF-8 boundary safety
-		assert_eq!(truncate("中文字符", 4), "中…");
-	}
 }

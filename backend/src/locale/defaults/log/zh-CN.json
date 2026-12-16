@@ -82,7 +82,9 @@
 	"maintenance": {
 		"tmpCleanup": "tmp 清理：已删除 {count} 个过期文件，释放 {mb} MB",
 		"tmpStartupCleanup": "启动 tmp 清理：已删除上次运行残留的 {count} 个文件，释放 {mb} MB",
-		"tmpStartupDeleteFailed": "启动 tmp 清理：删除 {path} 失败：{error}"
+		"tmpStartupDeleteFailed": "启动 tmp 清理：删除 {path} 失败：{error}",
+		"tmpStartupRenameFailed": "启动 tmp 清理：重命名 {path} 以进行后台清理失败，残留文件将交由定时清理回收：{error}",
+		"tmpStartupRecreateFailed": "启动 tmp 清理：重建空目录 {path} 失败：{error}"
 	},
 	"meta": {
 		"migrationCreateDirFailed": "Meta 迁移：创建目录 {dir} 失败：{error}",
@@ -94,6 +96,7 @@
 		"migrationStemTargetExists": "Meta 迁移：{path} 的目标 {to} 已存在，保留原文件不迁移",
 		"migrationStemMoveFailed": "Meta 迁移：重命名 {path} 失败：{error}",
 		"migrationStemDone": "Meta 迁移：共修正 {count} 个截断文件名的旧 meta",
+		"migrationStemMarkerFailed": "Meta 迁移：写入完成标记 {path} 失败：{error}",
 		"maintenanceAlreadyRunning": "输出目录维护：上一次维护仍在执行，跳过本次",
 		"cleanupDeleteFailed": "Meta 清理：删除 {name} 失败：{error}",
 		"cleanupDeleted": "Meta 清理：已删除孤立 meta {name}",
@@ -184,13 +187,17 @@
 		"broadcastLagged": "SSE 广播队列溢出，丢失 {count} 条事件"
 	},
 	"update": {
-		"installDone": "更新安装完成，准备启动新版本",
-		"exePathFailed": "无法获取可执行文件路径：{error}，请手动重启",
-		"launching": "正在启动新版本：{exe} {args}",
-		"launchSuccess": "新版本进程已启动 PID={pid}",
-		"launchFailed": "启动新版本失败：{error}，请手动重启",
-		"unzipped": "已解压：{path}",
-		"unzipDone": "zip 解压完成，所有文件已替换"
+		"installDone": "更新准备就绪，更新程序将接管完成替换并重启",
+		"launching": "启动更新程序：{exe} {args}",
+		"launchSuccess": "更新程序已启动 PID={pid}",
+		"launchFailed": "启动更新程序失败：{error}（程序未受影响，可重试更新）",
+		"unzipped": "已解压到 {path}",
+		"checksumMalformed": "更新校验文件格式非法——跳过完整性校验",
+		"checksumUnavailable": "更新校验文件不可用（{error}）——跳过完整性校验",
+		"checksumTaskFailed": "更新校验文件获取任务失败（{error}）——跳过完整性校验",
+		"progressStalled": "updater 进度停滞——终止其进程",
+		"workspaceCleaning": "清理更新工作区：{path}",
+		"workspaceCleanupFailed": "更新工作区清理失败：{path}——{error}"
 	},
 	"segment": {
 		"startupRemovedEmpty": "启动：已移除 {dir} 下 {count} 个空目录"
@@ -237,7 +244,15 @@
 		"updateDone": "FFmpeg 已更新：{version}",
 		"updateFailed": "FFmpeg 自动更新失败（继续使用当前版本）：{error}",
 		"leftoverCleanupFailed": "清理 FFmpeg 残留文件 {path} 失败：{error}",
-		"migrateLibDirFailed": "迁移 FFmpeg lib 目录失败 {from} → {to}：{error}"
+		"migrateLibDirFailed": "迁移 FFmpeg lib 目录失败 {from} → {to}：{error}",
+		"checksumTaskFailed": "获取 FFmpeg 校验文件任务失败：{error}",
+		"checksumFetchFailed": "获取 FFmpeg 校验文件失败：{error}",
+		"checksumInvalid": "FFmpeg 校验文件内容无效",
+		"installTaskCrashed": "安装任务崩溃：{error}",
+		"downloadEngine": "FFmpeg 下载引擎：{msg}",
+		"downloadTaskFailed": "下载任务汇入失败：{error}",
+		"downloadFailed": "下载 FFmpeg 失败：{error}",
+		"downloadAborted": "下载已中止"
 	},
 	"ech": {
 		"tlsConfigFailed": "ECH TLS 配置初始化失败，该主机按无 ECH 通道负缓存：{host}",

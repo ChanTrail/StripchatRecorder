@@ -99,11 +99,19 @@ pub async fn cancel_postprocess(
 	Ok(serde_json::json!({ "ok": true }))
 }
 
-/// 获取后处理队列中的全部任务 / Get all tasks in the post-processing queue
+/// 获取后处理队列中的全部任务（全量 meta 扫描在 blocking 线程执行）/
+/// Get all tasks in the post-processing queue (the full meta scan runs on a blocking thread)
 ///
 /// Params：
 /// - `state` (`State<'_, DesktopState>`)：桌面端全局状态 / Desktop global state
 #[tauri::command]
 pub async fn get_postprocess_tasks(state: State<'_, DesktopState>) -> CmdResult<serde_json::Value> {
-	Ok(serde_json::to_value(state.app_state.pp_queue.get_all_tasks()).unwrap())
+	// get_all_tasks 同步读取解析 meta/ 目录下全部文件，大库存量+磁盘繁忙时可达秒级，
+	// 不能占用 async worker / get_all_tasks synchronously reads and parses every meta
+	// file under meta/ — seconds with a large library on a busy disk; keep it off async workers
+	let pp_queue = std::sync::Arc::clone(&state.app_state.pp_queue);
+	let tasks = tokio::task::spawn_blocking(move || pp_queue.get_all_tasks())
+		.await
+		.unwrap_or_default();
+	Ok(serde_json::to_value(tasks).unwrap())
 }

@@ -1,0 +1,30 @@
+# 分块续传下载引擎微 crate / Chunked resumable download engine micro-crate
+#
+# 供 updater（更新包下载）与 backend（FFmpeg 下载）共用的同一实现：
+# 纯 Rust 多线程分块 + 断点续传（ureq/rustls/ring，零 unsafe、无 cmake/nasm/
+# openssl 依赖）。刻意保持零上层耦合——进度/日志/中止全经 Events 回调注入，
+# 不依赖 tokio，阻塞式调用方自行 spawn_blocking。
+#
+# The single implementation shared by the updater (update-package downloads)
+# and the backend (FFmpeg downloads): pure-Rust multi-threaded chunking with
+# resume (ureq/rustls/ring — zero unsafe, no cmake/nasm/openssl). Deliberately
+# decoupled from any upper layer — progress/log/abort are all injected through
+# the Events callbacks; no tokio dependency, blocking callers should use
+# spawn_blocking.
+[package]
+name = "stripchat-dl"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# 与 updater 相同的选型理由 / Same selection rationale as the updater
+ureq = { version = "3.6", default-features = false, features = [
+	"rustls-no-provider",
+	"rustls-webpki-roots",
+	"socks-proxy",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+# 下载产物 sha256 校验（纯 Rust，与 backend 同族）/
+# sha256 verification of downloaded artifacts (pure Rust, same family as the backend)
+sha2 = "0.11"

@@ -1,0 +1,59 @@
+# 独立更新程序 crate / Standalone updater crate
+#
+# 随各平台 release zip 分发（server 与 desktop 便携版共用同一个二进制），
+# 安装在主程序旁边。更新完全由本程序接管：主程序版本检查后把本程序复制到
+# 临时 workspace 启动，随后主程序保持运行展示进度——下载（纯 Rust 多线程
+# 分块 + 断点续传，ureq/rustls/ring）、解压、替换、回滚、重启全部在这里完成。
+# TLS 刻意选 ring 而非 aws-lc-rs：纯 Rust 编译链（无 cmake/nasm），
+# 保持本 crate 独立快速构建。
+#
+# Shipped inside every platform release zip (shared by server and desktop
+# portable), installed next to the main binary. The update is fully taken over
+# by this program: after the version check the main app copies this binary into
+# a temporary workspace and launches it, then stays alive displaying progress —
+# download (pure-Rust multi-threaded chunked with resume, ureq/rustls/ring),
+# extraction, replacement, rollback and relaunch all happen here. The TLS
+# crypto provider is deliberately ring instead of aws-lc-rs: a pure-Rust build
+# chain (no cmake/nasm) keeping this crate fast to build standalone.
+[package]
+name = "stripchat-updater"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "StripchatRecorderUpdater"
+path = "src/main.rs"
+
+[dependencies]
+# 分块续传下载引擎（本仓库内共享 crate：updater 与 backend 同一实现）/
+# Chunked resumable download engine (in-repo shared crate: one implementation
+# for the updater and the backend)
+stripchat-dl = { path = "../dl" }
+
+# zip 解压（纯 Rust，与 backend 同版本同特性）/
+# zip extraction (pure Rust, same version and features as the backend)
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+
+[target.'cfg(windows)'.dependencies]
+# OpenProcess / WaitForSingleObject / CloseHandle /
+# OpenProcess / WaitForSingleObject / CloseHandle
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+# kill(pid, 0) 存活探测 / kill(pid, 0) liveness probing
+libc = "0.2"
+
+[profile.release]
+# 二进制体积优先：随 zip 分发，每层平台包都要带上它 /
+# Optimize for size: shipped inside every platform zip
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "z"
+panic = "abort"
+
+# Windows 资源嵌入（exe 图标）；非 Windows 目标为空操作 /
+# Windows resource embedding (exe icon); a no-op for non-Windows targets
+[build-dependencies]
+embed-resource = "3"

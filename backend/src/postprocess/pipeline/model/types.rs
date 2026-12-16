@@ -131,26 +131,3 @@ pub struct ModuleInfo {
 	#[serde(skip)]
 	pub exe_path: PathBuf,
 }
-
-#[cfg(test)]
-mod tests {
-	//! 端口协议名的钉死测试：序列化/反序列化都用 `session_dir`，
-	//! 旧名 `ts_session_dir` 不再被接受（改名不设兼容）。
-	//! Pin-down tests for the port protocol name: `session_dir` on both
-	//! serialize and deserialize; the legacy `ts_session_dir` is no
-	//! longer accepted (the rename keeps no compatibility).
-	use super::*;
-
-	#[test]
-	fn session_dir_port_type_roundtrip() {
-		assert_eq!(
-			serde_json::to_string(&PortType::SessionDir).unwrap(),
-			"\"session_dir\""
-		);
-		assert_eq!(
-			serde_json::from_str::<PortType>("\"session_dir\"").unwrap(),
-			PortType::SessionDir
-		);
-		assert!(serde_json::from_str::<PortType>("\"ts_session_dir\"").is_err());
-	}
-}

@@ -82,7 +82,9 @@
 	"maintenance": {
 		"tmpCleanup": "tmp cleanup: removed {count} stale file(s), freed {mb} MB",
 		"tmpStartupCleanup": "Startup tmp cleanup: removed {count} leftover file(s) from the previous run, freed {mb} MB",
-		"tmpStartupDeleteFailed": "Startup tmp cleanup: failed to delete {path}: {error}"
+		"tmpStartupDeleteFailed": "Startup tmp cleanup: failed to delete {path}: {error}",
+		"tmpStartupRenameFailed": "Startup tmp cleanup: failed to rename {path} for background cleanup, leaving it for the scheduled cleanup: {error}",
+		"tmpStartupRecreateFailed": "Startup tmp cleanup: failed to recreate empty directory {path}: {error}"
 	},
 	"meta": {
 		"migrationCreateDirFailed": "Meta migration: failed to create dir {dir}: {error}",
@@ -94,6 +96,7 @@
 		"migrationStemTargetExists": "Meta migration: target {to} for {path} already exists, keeping the original file",
 		"migrationStemMoveFailed": "Meta migration: failed to rename {path}: {error}",
 		"migrationStemDone": "Meta migration: fixed {count} legacy meta file(s) with truncated names",
+		"migrationStemMarkerFailed": "Meta migration: failed to write completion marker {path}: {error}",
 		"maintenanceAlreadyRunning": "Output directory maintenance: previous run still in progress, skipping this run",
 		"cleanupDeleteFailed": "Meta cleanup: failed to delete {name}: {error}",
 		"cleanupDeleted": "Meta cleanup: deleted orphaned meta {name}",
@@ -184,13 +187,17 @@
 		"broadcastLagged": "SSE broadcast lagged, {count} events dropped"
 	},
 	"update": {
-		"installDone": "Update installation complete, launching new version",
-		"exePathFailed": "Failed to get executable path: {error}, please restart manually",
-		"launching": "Launching new version: {exe} {args}",
-		"launchSuccess": "New version process started PID={pid}",
-		"launchFailed": "Failed to launch new version: {error}, please restart manually",
+		"installDone": "Update prepared, the updater takes over to finish replacement and restart",
+		"launching": "Launching updater: {exe} {args}",
+		"launchSuccess": "Updater process started PID={pid}",
+		"launchFailed": "Failed to launch updater: {error} (the app is unaffected; retry the update)",
 		"unzipped": "Extracted: {path}",
-		"unzipDone": "zip extraction complete, all files replaced"
+		"checksumMalformed": "Update checksum file malformed — skipping integrity verification",
+		"checksumUnavailable": "Update checksum unavailable ({error}) — skipping integrity verification",
+		"checksumTaskFailed": "Update checksum fetch task failed ({error}) — skipping integrity verification",
+		"progressStalled": "Updater progress stalled — killing its process",
+		"workspaceCleaning": "Cleaning update workspace: {path}",
+		"workspaceCleanupFailed": "Update workspace cleanup failed: {path} — {error}"
 	},
 	"segment": {
 		"startupRemovedEmpty": "Startup: removed {count} empty directories under {dir}"
@@ -237,7 +244,15 @@
 		"updateDone": "FFmpeg updated: {version}",
 		"updateFailed": "FFmpeg auto-update failed (keeping the current version): {error}",
 		"leftoverCleanupFailed": "Failed to clean up FFmpeg leftover {path}: {error}",
-		"migrateLibDirFailed": "Failed to migrate ffmpeg lib dir {from} → {to}: {error}"
+		"migrateLibDirFailed": "Failed to migrate ffmpeg lib dir {from} → {to}: {error}",
+		"checksumTaskFailed": "FFmpeg checksum fetch task failed: {error}",
+		"checksumFetchFailed": "Failed to fetch the FFmpeg checksum file: {error}",
+		"checksumInvalid": "FFmpeg checksum file content invalid",
+		"installTaskCrashed": "Install task crashed: {error}",
+		"downloadEngine": "FFmpeg download engine: {msg}",
+		"downloadTaskFailed": "Download task join failed: {error}",
+		"downloadFailed": "FFmpeg download failed: {error}",
+		"downloadAborted": "Download aborted"
 	},
 	"ech": {
 		"tlsConfigFailed": "ECH TLS config init failed; host negative-cached as no-ECH: {host}",

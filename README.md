@@ -35,8 +35,8 @@
     - **notify_discord** — 通过 Discord Webhook 发送录制信息和封面图
     - **notify_telegram** — 通过 MTProto 发送录制信息、封面图和视频（支持超过 2 GB 的大文件，支持 HTTP/SOCKS5 代理）
     - **cleanup** — 后处理完成后清理录制相关文件及临时缓存
-- **社区模块市场**：在 Web UI 中浏览、安装、更新社区贡献的后处理模块，支持配置下载代理和加速镜像
-- **关于页面 / 自动更新**：检查 GitHub Releases 新版本；非 Docker 环境支持一键下载并自动替换程序文件；Docker 环境提示手动更新镜像；更新日志以 Markdown 格式渲染并可展开阅读，附贡献者列表与仓库 / Telegram 频道 / FFmpeg 构建源链接
+- **社区模块市场**：在 Web UI 中浏览、安装、更新社区贡献的后处理模块，支持配置下载代理和 GitHub 加速镜像站（同一加速站同时作用于 FFmpeg 与应用更新下载，FFmpeg 压缩包多线程分块 + 断点续传）
+- **关于页面 / 自动更新**：检查 GitHub Releases 新版本；非 Docker 环境支持一键下载并自动替换程序文件（多线程分块下载 + 断点续传，支持 GitHub 加速镜像站）；Docker 环境提示手动更新镜像；更新日志以 Markdown 格式渲染并可展开阅读，附贡献者列表与仓库 / Telegram 频道 / FFmpeg 构建源链接
 - **服务状态页**：持续探测各依赖服务（StripChat API、StripChat 浏览页、camgirlfinder、GitHub、各 CDN 域）的连通性与延时，ECG 式滚动曲线展示；探测走与生产相同的通道（代理 / ECH / 镜像按当前设置生效），直连与 ECH 双腿并列对比，提供商徽标按响应头自动识别
 - **资源占用页**：按进程树（主程序 / 模块 / ffmpeg / 其他，含模块唤起的子进程）实时统计 CPU、内存、PID、磁盘读写速率与 GPU 利用率及显存（Windows PDH / Linux fdinfo 采样），附系统网络收发卡与 CPU/内存/磁盘/网络/GPU 趋势图
 - **应用内通知面板**：主播改名与失效提醒、FFmpeg 安装/更新里程碑、版本更新提醒等事件入库展示
@@ -206,7 +206,7 @@ Desktop 端安装包（NSIS、deb、dmg）不把模块放在程序安装目录�
 
 目录不存在时可手动创建；应用启动后会自动监控该目录，新增/删除模块无需重启。
 
-**便携版（Windows `*-portable.zip`、Linux AppImage）**：数据目录跟随程序本体——`config/`、`modules/`、`tools/` 等都在可执行文件（Windows 为 exe 同目录、AppImage 为 .AppImage 文件所在目录）旁边，模块直接放进旁边的 `modules/` 即可。Windows 便携 zip 已内含模块。首次运行时若旧安装版的每用户数据目录里已有 `config/`、`locale/`、`modules/`，会自动迁移过来（仅当便携目录中对应目录不存在）。
+**便携版（Windows `*-portable.zip`、Linux AppImage）**：数据目录跟随程序本体——`config/`、`modules/`、`tools/` 等都在可执行文件（Windows 为 exe 同目录、AppImage 为 .AppImage 文件所在目录）旁边，模块直接放进旁边的 `modules/` 即可。Windows 便携 zip 已内含模块。首次运行时若旧安装版的每用户数据目录里已有 `config/`、`locale/`、`modules/`，会自动迁移过来（仅当便携目录中对应目录不存在）。Windows 便携版的应用内更新由独立更新程序全程接管：主程序完成版本检查后，把程序目录里的 `StripchatRecorderUpdater.exe` 复制到临时目录启动，随后保持运行并实时展示 updater 回报的进度（多线程分块下载、断点续传、解压）；新版本就绪后主程序才退出，文件替换（失败自动回滚）、重启由 updater 完成，`config/`、`recordings/` 等用户数据不受影响（Linux AppImage 由 tauri 更新器直接替换 .AppImage 文件本体）。
 
 ---
 

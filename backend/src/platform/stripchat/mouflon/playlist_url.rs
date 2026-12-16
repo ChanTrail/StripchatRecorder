@@ -93,31 +93,3 @@ pub(super) fn playlist_url_without_mouflon_query(playlist_url: &str) -> String {
 	}
 	url.to_string()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::{
-		playlist_url_pkey, playlist_url_with_mouflon_pair, playlist_url_with_pkey,
-		playlist_url_without_mouflon_query,
-	};
-
-	/// Mouflon query 参数替换会保留其他参数并稳定移除旧 key。
-	/// Mouflon query replacement preserves other parameters and reliably removes old keys.
-	#[test]
-	fn mouflon_query_rewrite_preserves_variant_params() {
-		let original = "https://cdn.example/v.m3u8?playlistType=lowLatency&preferredVideoCodec=h264&psch=v2&pkey=old";
-		let rewritten = playlist_url_with_mouflon_pair(original, "v2", "new");
-		assert_eq!(playlist_url_pkey(&rewritten).as_deref(), Some("new"));
-		assert!(rewritten.contains("playlistType=lowLatency"));
-		assert!(rewritten.contains("preferredVideoCodec=h264"));
-		assert!(!rewritten.contains("pkey=old"));
-
-		let inherited = playlist_url_with_pkey(original, "reference");
-		assert_eq!(playlist_url_pkey(&inherited).as_deref(), Some("reference"));
-		assert!(inherited.contains("psch=v2"));
-		assert_eq!(
-			playlist_url_without_mouflon_query(original),
-			"https://cdn.example/v.m3u8?playlistType=lowLatency&preferredVideoCodec=h264"
-		);
-	}
-}

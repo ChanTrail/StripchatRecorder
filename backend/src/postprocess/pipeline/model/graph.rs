@@ -93,6 +93,42 @@ pub struct PipelineConfig {
 }
 
 impl PipelineConfig {
+	/// 解析已启用的 segment_merge 节点的自定义输出目录（trim 后为空视为未配置）。
+	///
+	/// 此前该解析逻辑在 Server/Desktop 各处复制粘贴且 trim 处理不一致；统一在此。
+	///
+	/// Resolve the custom output directory of the enabled segment_merge node
+	/// (treated as unconfigured when empty after trimming).
+	///
+	/// Previously this resolution was copy-pasted across server/desktop call sites
+	/// with inconsistent trim handling; unified here.
+	pub fn enabled_segment_merge_output_dir(&self) -> Option<String> {
+		self.nodes
+			.iter()
+			.find(|n| n.module_id == super::types::SEGMENT_MERGE_MODULE_ID && n.enabled)
+			.and_then(|n| n.params.get("output_dir"))
+			.and_then(|v| v.as_str())
+			.map(|s| s.trim())
+			.filter(|s| !s.is_empty())
+			.map(|s| s.to_string())
+	}
+
+	/// 解析 segment_merge 节点的输出格式（默认 mkv，不按 enabled 过滤——
+	/// 禁用时本就不会有合并活动，格式值仅作展示/推导用途）。
+	///
+	/// Resolve the output format of the segment_merge node (default mkv; not
+	/// filtered by enabled — a disabled node implies no merge activity anyway,
+	/// and the format value is for display/derivation purposes only).
+	pub fn segment_merge_format(&self) -> String {
+		self.nodes
+			.iter()
+			.find(|n| n.module_id == super::types::SEGMENT_MERGE_MODULE_ID)
+			.and_then(|n| n.params.get("format"))
+			.and_then(|v| v.as_str())
+			.unwrap_or("mkv")
+			.to_string()
+	}
+
 	/// 从 nodes[].inputs 派生完整的有向边列表（唯一的连线数据来源）。
 	/// node_id="0" 的连接表示来自录制输入节点，执行时作为初始输入，
 	/// 不产生实际的 PipelineEdge（run_pipeline 通过 root_nodes 处理）。

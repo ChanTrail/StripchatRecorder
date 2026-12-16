@@ -1,7 +1,7 @@
 FROM debian:latest AS builder
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.5" \
+      version="0.6.0" \
       description="Stripchat Recorder Docker builder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources
@@ -63,7 +63,7 @@ RUN . /root/.cargo/env && pnpm run build
 FROM debian:latest
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.5.5" \
+      version="0.6.0" \
       description="Stripchat Recorder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources
@@ -92,7 +92,7 @@ RUN mkdir -p /app/stripchat-recorder/logs \
              /app/stripchat-recorder/config
 WORKDIR /app
 
-COPY --from=builder /app/build/stripchat-recorder /app/stripchat-recorder/
+COPY --from=builder /app/build/StripchatRecorder-Server /app/stripchat-recorder/
 COPY --from=builder /app/build/modules/ /app/stripchat-recorder/modules.default/
 
 # 镜像不内置 FFmpeg：首次启动由设置向导引导选择来源（就地自动下载 /
@@ -109,7 +109,7 @@ COPY --from=builder /app/build/modules/ /app/stripchat-recorder/modules.default/
 # injects the tools dir into module child processes' PATH itself.
 RUN mkdir -p /app/stripchat-recorder/tools
 
-RUN chmod +x /app/stripchat-recorder/stripchat-recorder
+RUN chmod +x /app/stripchat-recorder/StripchatRecorder-Server
 
 RUN printf '%s\n' \
     '#!/bin/sh' \
@@ -119,7 +119,7 @@ RUN printf '%s\n' \
     '' \
     '# LANGUAGE / PORT env vars are applied to config/settings.json by the program itself' \
     '# at startup (it also creates the file on first run)' \
-    'exec /app/stripchat-recorder/stripchat-recorder "$@"' \
+    'exec /app/stripchat-recorder/StripchatRecorder-Server "$@"' \
     > /entrypoint.sh && chmod +x /entrypoint.sh
 
 VOLUME ["/app/stripchat-recorder/logs", "/app/stripchat-recorder/fragment", "/app/stripchat-recorder/recordings", "/app/stripchat-recorder/modules", "/app/stripchat-recorder/meta", "/app/stripchat-recorder/config", "/app/stripchat-recorder/tools"]

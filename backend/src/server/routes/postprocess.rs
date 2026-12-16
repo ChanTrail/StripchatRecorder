@@ -101,9 +101,18 @@ pub async fn list_modules() -> ApiResult<serde_json::Value> {
 pub async fn get_postprocess_tasks(
 	AxumState(s): AxumState<ServerState>,
 ) -> ApiResult<serde_json::Value> {
-	Ok(Json(
-		serde_json::to_value(s.app_state.pp_queue.get_all_tasks()).unwrap(),
-	))
+	// get_all_tasks 会同步读取并解析 meta/ 目录下的全部 meta 文件，
+	// 大库存量 + 磁盘被后处理占满时可达秒级——必须移出 async worker，
+	// 否则页面加载期的这次调用会卡住 worker、拖慢所有并发请求
+	// get_all_tasks synchronously reads and parses every meta file under meta/,
+	// which can take seconds with a large library while the disk is saturated by
+	// post-processing — it must move off the async worker, otherwise this page-load
+	// call parks a worker and slows down every concurrent request
+	let pp_queue = std::sync::Arc::clone(&s.app_state.pp_queue);
+	let tasks = tokio::task::spawn_blocking(move || pp_queue.get_all_tasks())
+		.await
+		.unwrap_or_default();
+	Ok(Json(serde_json::to_value(tasks).unwrap()))
 }
 
 /// 获取指定视频的模块输出路径（如 contact_sheet 生成的预览图路径），供前端展示
@@ -125,11 +134,23 @@ pub async fn get_postprocess_tasks(
 /// executed), avoiding returning paths that were never confirmed successful or that
 /// no longer match the actual params (e.g. contact_sheet's `format` param changed since).
 pub async fn get_module_outputs(Json(body): Json<PathBody>) -> ApiResult<serde_json::Value> {
-	let video_path = std::path::Path::new(&body.path);
-	let meta = crate::recording::meta::read_meta(video_path);
-	let outputs = crate::recording::meta::extract_verified_module_outputs(
-		meta.as_ref().and_then(|m| m.pp_execution.as_deref()),
-	);
+	// meta 读取与输出路径的磁盘存在性验证都是同步 IO，移出 async worker
+	// The meta read and the on-disk existence verification of output paths are
+	// synchronous IO — keep them off the async worker
+	let outputs = tokio::task::spawn_blocking(move || {
+		let video_path = std::path::Path::new(&body.path);
+		let meta = crate::recording::meta::read_meta(video_path);
+		crate::recording::meta::extract_verified_module_outputs(
+			meta.as_ref().and_then(|m| m.pp_execution.as_deref()),
+		)
+	})
+	.await
+	// JoinError（任务 panic/取消）属于内部错误，应传播而非静默返回空列表
+	// （与 Desktop 端行为一致；吞掉会让"内部故障"与"无输出"无法区分）
+	// A JoinError (task panic/cancellation) is an internal error and must propagate
+	// rather than silently yielding an empty list (consistent with the desktop end;
+	// swallowing would make internal failure indistinguishable from "no outputs")
+	.map_err(|e| ApiError(e.to_string()))?;
 	Ok(Json(serde_json::to_value(outputs).unwrap()))
 }
 
@@ -250,7 +271,14 @@ pub async fn uninstall_community_module(
 ) -> ApiResult<serde_json::Value> {
 	use crate::postprocess::community;
 
-	community::uninstall_module(&body.module_id).map_err(|e| ApiError(e.to_string()))?;
+	// 删除模块文件是同步 fs IO，移出 async worker（与 Desktop 端一致）
+	// Removing module files is synchronous fs IO — keep it off the async worker
+	// (consistent with the desktop end)
+	let module_id = body.module_id.clone();
+	tokio::task::spawn_blocking(move || community::uninstall_module(&module_id))
+		.await
+		.map_err(|e| ApiError(e.to_string()))?
+		.map_err(|e| ApiError(e.to_string()))?;
 
 	Ok(Json(serde_json::json!({ "ok": true })))
 }

@@ -21,7 +21,9 @@ use stripchat_recorder_lib::core::emitter::EmitterExt;
 /// Params：
 /// - `state` (`State<'_, DesktopState>`)：桌面端全局状态 / Desktop global state
 #[tauri::command]
-pub async fn list_recordings(state: State<'_, DesktopState>) -> CmdResult<serde_json::Value> {
+pub async fn list_recordings(
+	state: State<'_, DesktopState>,
+) -> CmdResult<Vec<Arc<stripchat_recorder_lib::recording::service::RecordingFile>>> {
 	let app_state = Arc::clone(&state.app_state);
 	let recorder = Arc::clone(&state.recorder);
 	let files = tokio::task::spawn_blocking(move || {
@@ -30,83 +32,28 @@ pub async fn list_recordings(state: State<'_, DesktopState>) -> CmdResult<serde_
 	.await
 	.map_err(|e| e.to_string())?
 	.map_err(|e| e.to_string())?;
-	Ok(serde_json::to_value(files).unwrap())
+	// 直接返回结构体由 Tauri IPC 一次性序列化，避免 to_value 中间 DOM 的双重开销
+	// Return the structs directly for one-pass Tauri IPC serialization, avoiding the
+	// double cost of the to_value intermediate DOM
+	Ok(files)
 }
 
-/// 列出正在合并（`merging`）与等待合并（`waiting`）的分片会话目录，并附带预期的
-/// 合并产物路径与格式（取自 segment_merge 节点的 `format` 参数）。
+/// 列出正在合并（`merging`）与等待合并（`waiting`）的分片会话目录（薄壳）：
+/// 核心逻辑在 lib 层 `recording::merging_info` 共享实现，与 Server 行为一致。
 ///
-/// List session directories that are merging (`merging`) or waiting to merge
-/// (`waiting`), with the expected merged output path and format (taken from the
-/// segment_merge node's `format` param).
+/// List merging (`merging`) and waiting-to-merge (`waiting`) segment session
+/// directories (thin shell): the core logic lives in the shared lib implementation
+/// `recording::merging_info` and behaves exactly as the server does.
 ///
 /// Params：
 /// - `state` (`State<'_, DesktopState>`)：桌面端全局状态 / Desktop global state
 #[tauri::command]
 pub async fn get_merging_dirs(state: State<'_, DesktopState>) -> CmdResult<serde_json::Value> {
-	let settings = state.app_state.get_settings();
-	// merge_format 字段现在通过 segment_merge pipeline 节点控制，默认 mp4
-	// The merge_format field is now controlled by the segment_merge pipeline node, default mp4
-	let merge_format = {
-		let pipeline = state.app_state.get_pipeline();
-		pipeline
-			.nodes
-			.iter()
-			.find(|n| {
-				n.module_id
-					== stripchat_recorder_lib::postprocess::pipeline::SEGMENT_MERGE_MODULE_ID
-			})
-			.and_then(|n| n.params.get("format"))
-			.and_then(|v| v.as_str())
-			.unwrap_or("mkv")
-			.to_string()
-	};
-
-	let make_entry = |path: &std::path::PathBuf, status: &str| {
-		let path_str = path.to_string_lossy().to_string();
-		let stem = path
-			.file_name()
-			.and_then(|n| n.to_str())
-			.unwrap_or("")
-			.to_string();
-		let username = path
-			.parent()
-			.and_then(|p| p.file_name())
-			.and_then(|n| n.to_str())
-			.unwrap_or("unknown")
-			.to_string();
-		let parent = path
-			.parent()
-			.map(|p| p.to_string_lossy().to_string())
-			.unwrap_or_default();
-		let sep = if path_str.contains('\\') { "\\" } else { "/" };
-		let merged_path = format!("{}{}{}.{}", parent, sep, stem, merge_format);
-		serde_json::json!({
-			"session_dir": path_str,
-			"merged_path": merged_path,
-			"merge_format": merge_format,
-			"username": username,
-			"status": status,
-		})
-	};
-
-	let mut result: Vec<serde_json::Value> = state
-		.recorder
-		.merging_dirs
-		.read()
-		.iter()
-		.map(|p| make_entry(p, "merging"))
-		.collect();
-	result.extend(
-		state
-			.recorder
-			.waiting_merge_dirs
-			.read()
-			.iter()
-			.map(|p| make_entry(p, "waiting")),
+	let entries = stripchat_recorder_lib::recording::merging_info::get_merging_dirs_info(
+		&state.app_state,
+		&state.recorder,
 	);
-	let _ = settings;
-	Ok(serde_json::json!(result))
+	serde_json::to_value(entries).map_err(|e| e.to_string())
 }
 
 /// 删除录制文件；仅当本次请求实际删除时才推送 `recording-deleted` 事件。

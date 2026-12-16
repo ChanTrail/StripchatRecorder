@@ -5,6 +5,7 @@
 
 use super::{ActiveEntry, ClaimRejected, PpClaim, PpQueue, PpReservation};
 use std::path::Path;
+use std::sync::Arc;
 
 impl PpQueue {
 	/// 尝试为某个录制原子地取得后处理 claim。
@@ -30,10 +31,10 @@ impl PpQueue {
 	///   Recording identity key (see [`super::recording_key`])
 	/// - `path_key` (`&str`)：该任务在队列中的路径键 / The task's path key in the queue
 	pub fn try_claim(
-		&self,
+		self: &Arc<Self>,
 		recording_key: &str,
 		path_key: &str,
-	) -> Result<PpClaim<'_>, ClaimRejected> {
+	) -> Result<PpClaim, ClaimRejected> {
 		use std::collections::hash_map::Entry;
 		if self.is_removal_requested(recording_key) {
 			return Err(ClaimRejected::RemovalRequested);
@@ -57,7 +58,7 @@ impl PpQueue {
 			return Err(ClaimRejected::RemovalRequested);
 		}
 		Ok(PpClaim {
-			queue: self,
+			queue: Arc::clone(self),
 			recording_key: recording_key.to_string(),
 			path_key: path_key.to_string(),
 		})
@@ -98,7 +99,7 @@ impl PpQueue {
 	///
 	/// Params：
 	/// - `recording_key` (`&str`)：录制身份键 / Recording identity key
-	pub fn try_reserve(&self, recording_key: &str) -> Option<PpReservation<'_>> {
+	pub fn try_reserve(self: &Arc<Self>, recording_key: &str) -> Option<PpReservation> {
 		use std::collections::hash_map::Entry;
 		if self.is_removal_requested(recording_key) {
 			return None;
@@ -110,7 +111,7 @@ impl PpQueue {
 			}
 		}
 		let reservation = PpReservation {
-			queue: self,
+			queue: Arc::clone(self),
 			recording_key: recording_key.to_string(),
 		};
 		// 插入后复查删除意图（同 try_claim）；失败时 drop 守卫撤销刚插入的占位

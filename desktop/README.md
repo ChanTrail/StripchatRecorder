@@ -76,7 +76,7 @@ Desktop 安装版使用系统 App Data 目录存储配置：
 └── recordings/     默认录制输出目录（可在设置中修改）
 ```
 
-**便携版（Windows `*-portable.zip`、Linux AppImage）**：数据目录跟随程序本体——`config/`、`modules/`、`tools/` 等都在可执行文件旁边。首次运行时若旧安装版的每用户数据目录里已有 `config/`、`locale/`、`modules/`，会自动迁移过来（仅当便携目录中对应目录不存在）。
+**便携版（Windows `*-portable.zip`、Linux AppImage）**：数据目录跟随程序本体——`config/`、`modules/`、`tools/` 等都在可执行文件旁边。首次运行时若旧安装版的每用户数据目录里已有 `config/`、`locale/`、`modules/`，会自动迁移过来（仅当便携目录中对应目录不存在）。便携版的应用内更新：Windows 上由独立更新程序全程接管——主程序版本检查后把 `StripchatRecorderUpdater.exe` 复制到临时目录启动并退出，下载、替换（失败自动回滚）、重启全部由它完成，`config/` 等用户数据不受影响；Linux 由 tauri 更新器直接替换 .AppImage 文件本体。
 
 ## 转发流（Relay）
 

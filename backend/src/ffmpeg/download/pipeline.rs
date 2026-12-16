@@ -1,12 +1,12 @@
 //! FFmpeg 下载-安装流水线 / FFmpeg Download-Install Pipeline
 //!
 //! 一次安装的完整链路（[`fn@install`] 为唯一入口，[`super::INSTALL_MUTEX`]
-//! 串行化）：锁前占位事件 → 校验文件 → 分段探测 → 并行分段或单流下载 →
+//! 串行化）：锁前占位事件 → 校验文件 → 分段探测 → 共享引擎分块续传下载 →
 //! sha256 校验 → 等空闲 → 阻塞安装 → 终态事件。
 //!
 //! The full install chain ([`fn@install`] is the single entry, serialized by
 //! [`super::INSTALL_MUTEX`]): pre-lock placeholder event → checksum → range
-//! probe → parallel or single-stream download → sha256 verify → wait for idle →
+//! probe → shared-engine chunked resumable download → sha256 verify → wait for idle →
 //! blocking install → terminal event.
 //!
 //! 本文件是组装层：按职责声明子模块并原样再导出入口，保持
@@ -23,8 +23,8 @@
 //!   runs the main flow inside `tokio::spawn` (network download async →
 //!   extract/smoke-test/swap `spawn_blocking`)
 //! - [`fetch`]：压缩包获取——`.sha256` 校验文件拉取解析、`Range` 分段探测、
-//!   并行分段或单流下载 / archive fetching — `.sha256` checksum fetch and
-//!   parsing, `Range` probing, parallel segmented or single-stream download
+//!   共享引擎分块续传下载 / archive fetching — `.sha256` checksum fetch and
+//!   parsing, `Range` probing, shared-engine chunked resumable download
 //! - [`blocking`]：阻塞线程上的解压（进度回调）→ chmod → 冒烟 → 换入 →
 //!   写标记 → 清理临时目录 / on a blocking thread — extract (progress
 //!   callback) → chmod → smoke → swap → write marker → clean temp dirs

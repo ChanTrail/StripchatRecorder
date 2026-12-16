@@ -111,15 +111,6 @@ const STAGING_DIR_NAME: &str = ".staging";
 /// Install marker file name (under tools).
 const MARKER_FILE_NAME: &str = "ffmpeg-build.json";
 
-/// 下载数据类请求的整体超时（秒）：压缩包体积约 200 MB，慢网络给足余量。
-/// Overall timeout for download data requests (seconds): the archive is ~200 MB,
-/// allow headroom for slow networks.
-const DOWNLOAD_TIMEOUT_SECS: u64 = 3600;
-
-/// 小型请求（更新检查拉取校验文件）的整体超时（秒）。
-/// Overall timeout for small requests (update-check checksum fetch), seconds.
-const SMALL_TIMEOUT_SECS: u64 = 30;
-
 /// 首次自动更新检查前的延迟（启动后先让位给其他初始化）。
 /// Delay before the first auto-update check (yields to other startup work).
 const AUTO_UPDATE_FIRST_DELAY: Duration = Duration::from_secs(5 * 60);
@@ -129,14 +120,6 @@ const AUTO_UPDATE_INTERVAL: Duration = Duration::from_secs(3600);
 /// 等待空闲的轮询间隔。
 /// Idle-wait poll interval.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
-
-/// 并行下载的分段数。
-/// Number of parallel download segments.
-const PARALLEL_PARTS: u64 = 8;
-
-/// 走并行分段下载的最小总字节数（小于则直接单流）。
-/// Minimum total size for the parallel segmented path (smaller → single stream).
-const PARALLEL_MIN_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 全局安装互斥锁：启动安装、手动安装与自动更新共用，保证同时只有一个
 /// 安装在进行；慢网络下后来的任务在锁上排队而非并发。

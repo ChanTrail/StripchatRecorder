@@ -33,6 +33,8 @@ const {
 	listDir,
 	collectBinaries,
 	buildModules,
+	buildUpdater,
+	updaterBinName,
 	copyDir,
 	installDesktop,
 	readDesktopIdentifier,
@@ -126,16 +128,33 @@ for (const variant of variants) {
 	// Right after a --no-bundle variant, collect the bare binary into
 	// build/desktop/portable/ (detected from the args inside the loop, so variant
 	// order doesn't matter; still before cleanup removes build_tmp). Enabled by
-	// DESKTOP_COLLECT_NO_BUNDLE=1. Binary name = the Cargo package name.
+	// DESKTOP_COLLECT_NO_BUNDLE=1. Binary name = the explicit [[bin]] name.
 	if (args.includes("--no-bundle") && process.env.DESKTOP_COLLECT_NO_BUNDLE === "1") {
 		const cargoToml = fs.readFileSync(path.join(DESKTOP, "src-tauri", "Cargo.toml"), "utf8");
-		const pkgName = (cargoToml.match(/^\s*name\s*=\s*"([^"]+)"/m) || [])[1];
-		const binName = `${pkgName}${process.platform === "win32" ? ".exe" : ""}`;
+		// 产物名取 [[bin]] 段的显式 name（对用户统一为 StripchatRecorder-Desktop，与包名解耦）/
+		// The artifact name comes from the explicit [[bin]] name (unified as
+		// StripchatRecorder-Desktop for users, decoupled from the package name)
+		const binStem = (cargoToml.match(/\[\[bin\]\]\s*\n\s*name\s*=\s*"([^"]+)"/) || [])[1];
+		if (!binStem) throw new Error("Cargo.toml 缺少 [[bin]] name / missing [[bin]] name");
+		const binName = `${binStem}${process.platform === "win32" ? ".exe" : ""}`;
 		const binSrc = path.join(DESKTOP_TARGET, "release", binName);
 		const portableOut = path.join(DESKTOP_BUILD_OUT, "portable");
 		fs.mkdirSync(portableOut, { recursive: true });
 		fs.copyFileSync(binSrc, path.join(portableOut, binName));
 		console.log(`  ✓ build/desktop/portable/${binName}`);
+
+		// 便携版 zip 自更新依赖包内的独立 updater（与 server zip 同一二进制）：
+		// 更新时主程序从下载的 zip 解出它执行文件替换。workflow 打包便携 zip 时
+		// 用 portable\*.exe 通配复制，放在这里即自动进入 zip 根级。
+		// The portable zip's self-update relies on the standalone updater inside
+		// the package (same binary as in server zips): at update time the main
+		// app extracts it from the downloaded zip to perform the replacement.
+		// The workflow's portable-zip step copies portable\*.exe with a wildcard,
+		// so placing it here automatically lands it at the zip root.
+		const updaterName = updaterBinName();
+		const updaterBinDir = buildUpdater("release", null);
+		fs.copyFileSync(path.join(updaterBinDir, updaterName), path.join(portableOut, updaterName));
+		console.log(`  ✓ build/desktop/portable/${updaterName}`);
 	}
 }
 

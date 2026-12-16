@@ -1,6 +1,9 @@
-//! 后处理流水线执行编排：并发许可、最新流水线回读、脏节点计算、DAG 执行与进度回调。
-//! Post-processing pipeline execution orchestration: concurrency permit,
+//! 后处理流水线执行编排：预取许可接收、最新流水线回读、脏节点计算、DAG 执行与进度回调。
+//! 并发许可不再由本模块阻塞获取——由唯一派发器（`service::dispatch`）非阻塞预取后随工作项移交。
+//! Post-processing pipeline execution orchestration: pre-acquired permit handover,
 //! latest-pipeline re-read, dirty-node computation, DAG execution and progress callbacks.
+//! The concurrency permit is no longer acquired blocking here — the single dispatcher
+//! (`service::dispatch`) acquires it non-blockingly and hands it over with the work item.
 //!
 //! 节点开始/完成/进度回调中的 meta 快照推送辅助见 [`super::progress`]；
 //! 流水线跑完后的结果合并与收尾见 [`super::finalize`]；
@@ -37,37 +40,46 @@ use super::progress::emit_meta_update;
 
 // ─── 核心实现 / Core Implementation ──────────────────────────────────────────
 
-/// 后处理流水线执行的核心实现（同步，在阻塞线程中调用）。
+/// 后处理流水线执行的核心实现（同步，由派发器派生的阻塞线程调用）。
 ///
 /// 流程：
-/// 1. 获取串行锁（保证同一时刻只有一个后处理任务）
-/// 2. 检查取消标志
-/// 3. 从 meta 中读取上次 pp_execution，跳过已成功的节点
-/// 4. 执行 DAG 流水线，每个节点开始/完成时分步写入 meta 并推送事件
-/// 5. 全部完成后写入最终状态
+/// 1. 复查取消标志（派发决策到执行启动之间的微小窗口内可能被取消）
+/// 2. 从 meta 中读取上次 pp_execution，跳过已成功的节点
+/// 3. 执行 DAG 流水线，每个节点开始/完成时分步写入 meta 并推送事件
+/// 4. 全部完成后写入最终状态
 ///
-/// Core implementation of post-processing pipeline execution (synchronous, called in a blocking thread).
+/// Core implementation of post-processing pipeline execution (synchronous, called on a
+/// blocking thread spawned by the dispatcher).
+///
+/// Params：
+/// - `initial_path` (`&Path`)：流水线初始输入路径 / Pipeline initial input path
+/// - `video_path` (`&Path`)：关联视频文件路径（meta 定位用）/ Associated video path (for meta resolution)
+/// - `pipeline` (`&PipelineConfig`)：入队时的流水线快照（仅作回退）/ Enqueue-time pipeline snapshot (fallback only)
+/// - `emitter` (`&Arc<dyn Emitter>`)：事件发射器 / Event emitter
+/// - `recording_key` (`&str`)：录制身份键（claim 时使用的 meta 路径）/ Recording identity key (meta path used for the claim)
+/// - `state` (`&Arc<AppState>`)：全局状态 / Global state
+/// - `permit` (`SyncPermit`)：派发器预取的并发许可，本函数帧持有至收尾完成后释放 /
+///   Concurrency permit pre-acquired by the dispatcher; held by this frame until finalization completes
+#[allow(clippy::too_many_arguments)]
 pub fn run_postprocess_inner(
 	initial_path: &std::path::Path,
 	video_path: &std::path::Path,
 	pipeline: &PipelineConfig,
 	emitter: &Arc<dyn Emitter>,
-	// 录制身份键（claim 时使用的 meta 路径）/ Recording identity key (meta path used for the claim)
 	recording_key: &str,
 	state: &Arc<AppState>,
+	permit: crate::postprocess::queue::SyncPermit,
 ) {
 	let path_str = video_path.to_string_lossy().to_string();
 
-	// 先取得取消标志，排队等待许可期间被取消时能立即退出
-	// Get the cancel flag first so a cancel while queued for a permit exits immediately
+	// 取消标志在入队时已创建（enqueue 保证存在），这里直接取用
+	// The cancel flag was created at enqueue time (guaranteed by enqueue); fetch it here
 	let cancel_flag = state.pp_queue.make_cancel_flag(&path_str);
 
-	// 获取并发许可（阻塞直至有空闲槽位或被取消）
-	// Acquire a concurrency permit (blocks until a slot is free or the task is cancelled)
-	let permit = state.pp_queue.acquire_concurrency_permit(&cancel_flag);
-
-	// 检查是否在等待许可期间已被取消 / Check if cancelled while waiting for the permit
-	if permit.is_none() || state.pp_queue.is_cancelled(&path_str) {
+	// 复查是否在派发决策到执行启动之间的微小窗口内被取消
+	// Re-check whether cancellation landed in the tiny window between the dispatch
+	// decision and this execution thread actually starting
+	if state.pp_queue.is_cancelled(&path_str) {
 		// 写回 pp_error，避免 meta 卡在 pp_waiting 被扫描逻辑当作陈旧任务反复重新触发
 		// Persist pp_error so meta doesn't stay stuck at pp_waiting and get endlessly
 		// re-triggered by scan logic as a "stale" task
@@ -76,15 +88,18 @@ pub fn run_postprocess_inner(
 		state.pp_queue.remove(&path_str);
 		return;
 	}
+	// 许可由派发器预取并随工作项移交，持有至 finalize_run 返回后随本帧退出释放
+	// The permit is pre-acquired by the dispatcher and handed over with the work item;
+	// it is released when this frame exits after finalize_run returns
 	let _pp_permit = permit;
 
-	// 锁等待期间用户可能已更新流水线，获取锁后重新读取最新配置，
+	// 排队等待期间用户可能已更新流水线，执行启动时重新读取最新配置，
 	// 确保本次执行使用的是当前最新的流水线，而不是入队时的快照。
 	// 如果 state 里的流水线为空（nodes 全为空），保守地回退到传入参数。
 	//
-	// The user may have updated the pipeline while this task was waiting for the serial
-	// lock. Re-read the current pipeline after acquiring the lock so this run uses the
-	// latest configuration rather than the snapshot captured at enqueue time.
+	// The user may have updated the pipeline while this task was waiting in the queue.
+	// Re-read the current pipeline at execution start so this run uses the latest
+	// configuration rather than the snapshot captured at enqueue time.
 	// Fall back to the passed-in parameter when state's pipeline has no nodes.
 	let refreshed_pipeline: PipelineConfig;
 	let pipeline: &PipelineConfig = {
@@ -210,6 +225,18 @@ pub fn run_postprocess_inner(
 	let current_node_module_id = std::sync::Mutex::new(String::new());
 	let current_node_id = std::sync::Mutex::new(String::new());
 
+	// 进度写节流状态：模块 PROGRESS 行频率可达每秒数千条（PROGRESS_SCALE=10000，
+	// 大文件流式复制时按字节折算），若每条都执行"meta 读 + 原子写 + 全量快照 SSE"，
+	// 单个合并任务就能制造磁盘 IO 与事件风暴，多任务并发时整个系统（含 Web UI 后端）
+	// 都会变得迟缓。节流后中间帧被丢弃，最终进度由 on_node_done 保证写入，不影响正确性。
+	// Progress-write throttle state: module PROGRESS lines can arrive at thousands per
+	// second (PROGRESS_SCALE=10000, scaled by bytes during fast stream copies); running
+	// "meta read + atomic write + full-snapshot SSE" for every one of them lets a single
+	// merge task create a disk-IO and event storm, and with concurrent tasks the whole
+	// system (including the web UI backend) grinds down. Throttled intermediate frames
+	// are dropped; the final progress is guaranteed by on_node_done, so correctness is unaffected.
+	let last_progress_write = std::sync::Mutex::new(None::<std::time::Instant>);
+
 	// 构建预填输入槽：将已成功且未变更节点的 outputs 沿边传递给下游，确保新增/受影响的
 	// 节点能收到正确输入
 	// Build pre-filled collected slots: propagate unchanged succeeded nodes' outputs to
@@ -260,6 +287,10 @@ pub fn run_postprocess_inner(
 
 			*current_node_module_id.lock().unwrap() = module_id.to_string();
 			*current_node_id.lock().unwrap() = effective_id.to_string();
+			// 新节点开始：重置节流，让该节点的首帧进度立即写入/推送
+			// New node start: reset the throttle so this node's first progress frame
+			// is written/pushed immediately
+			*last_progress_write.lock().unwrap() = None;
 
 			crate::recording::meta::set_pp_progress(
 				&video_path_buf,
@@ -368,10 +399,29 @@ pub fn run_postprocess_inner(
 				old_path_for_migration.as_deref(),
 			);
 		},
-		// on_progress：直接用共享变量中的 module_id，无需 read_meta，大幅降低磁盘 I/O
+		// on_progress：直接用共享变量中的 module_id，无需 read_meta，大幅降低磁盘 I/O；
+		// 另按固定间隔节流——进度条 2 次/秒的更新已足够平滑
 		// on_progress: use module_id from shared variable directly, no read_meta needed,
-		// significantly reducing disk I/O during high-frequency progress reporting
+		// significantly reducing disk I/O during high-frequency progress reporting;
+		// additionally throttled to a fixed interval — 2 updates/sec is perfectly smooth
+		// for a progress bar
 		&|effective_id, mod_done, _mod_total, _status_text| {
+			// 节流检查：距上次写入不足间隔时丢弃本帧。首帧（None）必定通过，
+			// 保证进度条能立即出现 / Throttle check: drop frames arriving within the
+			// interval of the last write. The first frame (None) always passes,
+			// so the progress bar appears immediately
+			const PROGRESS_WRITE_INTERVAL: std::time::Duration =
+				std::time::Duration::from_millis(500);
+			{
+				let mut last = last_progress_write.lock().unwrap();
+				let now = std::time::Instant::now();
+				if let Some(t) = *last
+					&& now.duration_since(t) < PROGRESS_WRITE_INTERVAL
+				{
+					return;
+				}
+				*last = Some(now);
+			}
 			let module_id = current_node_module_id.lock().unwrap().clone();
 			let is_reusable_builtin = module_id
 				.starts_with(crate::postprocess::builtin_nodes::BUILTIN_PREFIX)

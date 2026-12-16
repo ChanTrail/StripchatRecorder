@@ -4,10 +4,9 @@
  *
  * 1. 安装前端依赖
  * 2. 前端 vue-tsc 类型检查
- * 3. 后端 cargo check
- * 4. 后端 cargo clippy
- * 5. 所有模块 cargo check
- * 6. 所有模块 cargo clippy
+ * 3. 后端 cargo check + clippy
+ * 4. 所有模块 cargo check + clippy
+ * 5. updater cargo check + clippy
  *
  * Usage: pnpm run check
  */
@@ -24,12 +23,16 @@ const {
 	header,
 	run,
 	checkModules,
-	clippyModules,
+	checkUpdater,
+	checkDl,
 	installFrontend,
 } = require("./common");
 
-const TOTAL = 6;
-header("Check", "frontend types · backend · backend clippy · modules · modules clippy");
+const TOTAL = 5;
+header(
+	"Check",
+	"frontend types · backend · modules · updater（各含 check + clippy / each with check + clippy）",
+);
 
 // ── Step 1: 安装依赖 / Install dependencies ──────────────────────────────────
 step(1, TOTAL, "Installing frontend dependencies");
@@ -39,25 +42,23 @@ installFrontend();
 step(2, TOTAL, "Checking frontend (vue-tsc)");
 run("pnpm exec vue-tsc --noEmit", { cwd: FRONTEND });
 
-// ── Step 3: 后端编译检查 / Backend compile check ─────────────────────────────
-step(3, TOTAL, "Checking backend (cargo check)");
+// ── Step 3: 后端检查 / Backend check ─────────────────────────────────────────
+step(3, TOTAL, "Checking backend (cargo check + clippy)");
 run(`cargo check --manifest-path "${BACKEND_MANIFEST}"`, {
 	env: nativeCargoEnv({ CARGO_TARGET_DIR: BACKEND_TARGET }),
 });
-
-// ── Step 4: 后端 Clippy / Backend clippy ─────────────────────────────────────
-step(4, TOTAL, "Checking backend (cargo clippy)");
 run(`cargo clippy --manifest-path "${BACKEND_MANIFEST}" -- -D warnings`, {
 	env: nativeCargoEnv({ CARGO_TARGET_DIR: BACKEND_TARGET }),
 });
 
-// ── Step 5: 模块编译检查 / Modules compile check ────────────────────────────
-step(5, TOTAL, "Checking modules (cargo check)");
+// ── Step 4: 模块检查 / Modules check ────────────────────────────────────────
+step(4, TOTAL, "Checking modules (cargo check + clippy)");
 checkModules();
 
-// ── Step 6: 模块 Clippy / Modules clippy ─────────────────────────────────────
-step(6, TOTAL, "Checking modules (cargo clippy)");
-clippyModules();
+// ── Step 5: updater 检查 / Updater check ─────────────────────────────────────
+step(5, TOTAL, "Checking updater (cargo check + clippy)");
+checkUpdater();
+checkDl();
 
 // ── 完成 / Done ──────────────────────────────────────────────────────────────
 const indent = NESTED ? "    " : "";

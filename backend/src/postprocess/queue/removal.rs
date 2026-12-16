@@ -3,6 +3,7 @@
 //! obtaining the per-recording removal execution right.
 
 use super::{PpQueue, PpRemovalExecution, PpRemovalGuard};
+use std::sync::Arc;
 
 impl PpQueue {
 	/// 登记删除录制的意图：守卫持有期间拒绝该录制新的 claim 与占位，并让流水线跳过
@@ -16,14 +17,14 @@ impl PpQueue {
 	///
 	/// Params：
 	/// - `recording_key` (`&str`)：录制身份键 / Recording identity key
-	pub fn request_removal(&self, recording_key: &str) -> PpRemovalGuard<'_> {
+	pub fn request_removal(self: &Arc<Self>, recording_key: &str) -> PpRemovalGuard {
 		*self
 			.removal_requested
 			.lock()
 			.entry(recording_key.to_string())
 			.or_insert(0) += 1;
 		PpRemovalGuard {
-			queue: self,
+			queue: Arc::clone(self),
 			recording_key: recording_key.to_string(),
 		}
 	}
@@ -53,7 +54,7 @@ impl PpQueue {
 	///
 	/// Params：
 	/// - `recording_key` (`&str`)：录制身份键 / Recording identity key
-	pub fn try_begin_removal(&self, recording_key: &str) -> Option<PpRemovalExecution<'_>> {
+	pub fn try_begin_removal(self: &Arc<Self>, recording_key: &str) -> Option<PpRemovalExecution> {
 		if !self
 			.removal_executing
 			.lock()
@@ -62,7 +63,7 @@ impl PpQueue {
 			return None;
 		}
 		Some(PpRemovalExecution {
-			queue: self,
+			queue: Arc::clone(self),
 			recording_key: recording_key.to_string(),
 		})
 	}

@@ -38,9 +38,20 @@ pub struct AppState {
 	pub(crate) data: RwLock<AppData>,
 	/// 配置目录路径（exe_dir/config/）/ Config directory path (exe_dir/config/)
 	config_dir: PathBuf,
-	/// 后处理任务队列（状态表 + 取消标志 + 串行锁），详见 `postprocess::queue`
-	/// Post-processing task queue (status table + cancel flags + serial lock), see `postprocess::queue`
-	pub pp_queue: crate::postprocess::queue::PpQueue,
+	/// 后处理任务队列（状态表 + 取消标志 + 并发控制 + 待派发队列），详见 `postprocess::queue`
+	/// 以 `Arc` 持有：守卫（claim/占位/删除权）与待派发工作项需要共享所有权以跨线程移动。
+	/// Post-processing task queue (status table + cancel flags + concurrency control +
+	/// pending-dispatch queue), see `postprocess::queue`. Held in an `Arc`: guards
+	/// (claims/reservations/removal rights) and pending work items need shared ownership
+	/// to move across threads.
+	pub pp_queue: std::sync::Arc<crate::postprocess::queue::PpQueue>,
+	/// 录制列表的 per-meta 派生数据缓存（大库存量下避免每次请求全量读取解析全部 meta），
+	/// 详见 `recording::list_cache`。
+	/// Per-meta derived-data cache for the recordings list (avoids re-reading and parsing
+	/// every meta on each request with large libraries), see `recording::list_cache`.
+	pub recordings_meta_cache: crate::recording::list_cache::MetaDerivedCache<
+		std::sync::Arc<crate::recording::service::RecordingFile>,
+	>,
 	/// 社区模块安装任务状态表（模块 ID → 已下载字节数）
 	/// 安装开始时写入，完成/失败时删除；前端重连 SSE 后可通过接口查询恢复状态。
 	/// Community module install tasks (module ID → downloaded bytes).

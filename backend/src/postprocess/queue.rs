@@ -9,25 +9,36 @@
 //! ## 设计 / Design
 //!
 //! - 并发度由用户设置中的 `max_pp_concurrent` 决定，通过 [`PpQueue::set_concurrency`] 动态更新。
-//! - 0 = 自动（= CPU 逻辑核心数 × 4）；≥1 = 手动固定并发数，上限同为 CPU × 4。
+//! - 0 = 自动（= CPU 逻辑核心数）；≥1 = 手动固定并发数，上限同为 CPU 逻辑核心数。
 //!   上限只是天花板，实际并发由负载监控 AIMD 闭环调节。
-//! - 并发控制使用纯同步原语（`Mutex<SemState>` + `Condvar`）实现计数信号量，
-//!   不依赖 tokio async，避免在 `spawn_blocking` 栈上调用 `block_on` 导致栈溢出。
+//! - **派发模型**：触发只做"入队"（微秒级返回），不为每个任务派生线程；唯一的派发器
+//!   （`postprocess::service::dispatch`）非阻塞竞争许可，拿到才为执行任务派生
+//!   blocking 线程。排队零线程成本，执行线程数永不超过许可上限——大批量重新触发
+//!   （如启动扫描发现大量陈旧录制）不会占满 tokio blocking 池、饿死程序内其他
+//!   `spawn_blocking` 工作。
+//! - 并发许可用纯同步原语（`Mutex<SemState>`）实现计数信号量，只支持非阻塞获取；
 //!   信号量分别记录上限 `limit` 与占用数 `in_use`，动态调整只修改上限，
 //!   可用许可始终为 `limit - in_use`，不会因反复调整而超发。
-//! - `cancel_flags` 允许调用方（如取消按钮）异步请求中止某个正在运行或排队的任务。
+//! - `cancel_flags` 允许调用方（如取消按钮）异步请求中止某个正在运行或排队的任务：
+//!   运行中的由模块执行循环内的标志检查中止，排队中的由派发器下一轮清扫移除。
 //! - [`PpQueue::get_all_tasks`] 合并内存中的运行时状态和 `meta/` 目录中的历史完成记录，
 //!   供前端一次性获取完整的任务列表。
 //!
 //! Concurrency is determined by the `max_pp_concurrent` user setting,
 //! updated dynamically via [`PpQueue::set_concurrency`].
-//! 0 = auto (= logical CPU count × 4); ≥1 = fixed count, capped at the same CPU × 4.
+//! 0 = auto (= logical CPU count); ≥1 = fixed count, capped at logical CPU count.
 //! The cap is only a ceiling — actual concurrency is regulated by the load-monitor AIMD loop.
-//! Concurrency control uses a pure sync counting semaphore (`Mutex<SemState>` + `Condvar`)
-//! to avoid calling `block_on` on a `spawn_blocking` stack (which causes stack overflow).
-//! The semaphore tracks the ceiling `limit` and the held count `in_use` separately; dynamic
-//! adjustments only change the ceiling, so available permits are always `limit - in_use`
-//! and repeated adjustments can never over-issue permits.
+//! **Dispatch model**: triggering only enqueues (returning in microseconds) without
+//! spawning a thread per task; the single dispatcher (`postprocess::service::dispatch`)
+//! non-blockingly competes for permits and only then spawns a blocking thread for the
+//! executing task. Queueing costs zero threads and execution threads never exceed the
+//! permit ceiling — mass re-triggers (e.g. a startup scan finding many stale recordings)
+//! cannot fill the tokio blocking pool and starve other `spawn_blocking` work.
+//! Concurrency permits use a pure sync counting semaphore (`Mutex<SemState>`) with
+//! non-blocking acquisition only. The semaphore tracks the ceiling `limit` and the
+//! held count `in_use` separately; dynamic adjustments only change the ceiling, so
+//! available permits are always `limit - in_use` and repeated adjustments can never
+//! over-issue permits.
 //!
 //! ## 子模块划分 / Submodule layout
 //!
@@ -45,10 +56,11 @@
 //! - `cancel`：任务取消标志 / task cancellation flags
 //! - `claims`：录制级 claim 与维护扫描占位 / recording-level claims and scan reservations
 //! - `removal`：删除意图与删除执行权 / removal intents and removal execution rights
+//! - `pending`：待派发 FIFO 队列与派发器唤醒 / pending-dispatch FIFO queue and dispatcher wake-ups
 
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -65,6 +77,7 @@ mod semaphore;
 mod cancel;
 mod claims;
 mod concurrency;
+mod pending;
 mod removal;
 mod tasks;
 
@@ -178,6 +191,49 @@ pub struct PpQueue {
 	/// 当前持有许可正在运行的任务数（acquire +1，permit drop -1）。
 	/// Number of tasks currently holding a permit and running (acquire +1, permit drop -1).
 	running_count: Arc<std::sync::atomic::AtomicUsize>,
+	/// 待派发工作项 FIFO 队列：触发只入队不派生线程，由唯一派发器按许可发放执行。
+	/// FIFO queue of pending work items: triggering only enqueues without spawning
+	/// threads; the single dispatcher hands out executions according to permits.
+	pending: Mutex<VecDeque<PendingWork>>,
+	/// 派发器唤醒通知（tokio Notify：唤醒许可可存放一次，先通知后等待不丢失）。
+	/// Dispatcher wake notification (tokio Notify: one wake permit is stored, so a
+	/// notify issued before the wait begins is not lost).
+	dispatch_notify: tokio::sync::Notify,
+	/// 派发器是否已启动（CAS 单发认领，见 `pending::try_claim_dispatcher_start`）。
+	/// Whether the dispatcher has been started (single-shot CAS claim,
+	/// see `pending::try_claim_dispatcher_start`).
+	dispatcher_started: AtomicBool,
+}
+
+/// 待派发的后处理工作项：触发路径入队的全部上下文。
+/// 执行所需的 `Arc<AppState>` 不放在这里而由派发器注入——避免
+/// `PpQueue → PendingWork → Arc<AppState> → PpQueue` 的引用环。
+///
+/// A pending post-processing work item: the full context enqueued by a trigger path.
+/// The `Arc<AppState>` needed for execution is deliberately NOT carried here but
+/// injected by the dispatcher — avoiding the reference cycle
+/// `PpQueue → PendingWork → Arc<AppState> → PpQueue`.
+pub struct PendingWork {
+	/// 流水线初始输入路径（通常是 session_dir）/ Pipeline initial input path (usually session_dir)
+	pub initial_path: std::path::PathBuf,
+	/// 关联视频文件路径（meta 定位用）/ Associated video file path (for meta resolution)
+	pub video_path: std::path::PathBuf,
+	/// 入队时的流水线快照：执行起点会回读最新配置，仅在 state 中配置为空时回退到此快照。
+	/// Pipeline snapshot from enqueue time: execution re-reads the latest config at start
+	/// and falls back to this snapshot only when state's config is empty.
+	pub pipeline: crate::postprocess::pipeline::PipelineConfig,
+	/// 事件发射器 / Event emitter
+	pub emitter: Arc<dyn crate::core::emitter::Emitter>,
+	/// 录制身份 claim 守卫：随工作项持有直至执行结束或被取消清扫，
+	/// 期间同一录制的重复触发与维护扫描误判都被阻止。
+	/// Recording-identity claim guard: held with the work item until execution finishes
+	/// or it is swept out by cancellation — meanwhile duplicate triggers of the same
+	/// recording and maintenance-scan misdetection are both prevented.
+	pub claim: PpClaim,
+	/// 任务队列路径键（入队时的 video_path 字符串）/ Task queue path key (the enqueue-time video_path string)
+	pub path_key: String,
+	/// 录制身份键（meta 路径，claim 时计算）/ Recording identity key (meta path, computed at claim time)
+	pub recording_key: String,
 }
 
 impl Default for PpQueue {
@@ -239,6 +295,9 @@ impl PpQueue {
 			max_permits: std::sync::atomic::AtomicUsize::new(1),
 			adjusted_permits: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
 			running_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+			pending: Mutex::new(VecDeque::new()),
+			dispatch_notify: tokio::sync::Notify::new(),
+			dispatcher_started: AtomicBool::new(false),
 		}
 	}
 }

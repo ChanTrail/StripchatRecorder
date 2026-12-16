@@ -25,6 +25,16 @@ const BUILD_OUT = path.join(ROOT, "build");
 /** 后端 Cargo.toml 路径 / Backend Cargo.toml path */
 const BACKEND_MANIFEST = path.join(ROOT, "backend", "Cargo.toml");
 
+/** updater（独立更新程序）crate 路径 / Updater (standalone updater) crate path */
+const UPDATER_DIR = path.join(ROOT, "updater");
+
+/** updater Cargo.toml 路径 / Updater Cargo.toml path */
+const UPDATER_MANIFEST = path.join(UPDATER_DIR, "Cargo.toml");
+// stripchat-dl 共享下载引擎 crate（backend/updater 的公共 path 依赖）/
+// stripchat-dl shared download engine crate (common path dependency of
+// backend/updater)
+const DL_MANIFEST = path.join(ROOT, "dl", "Cargo.toml");
+
 /** 后端编译产物目录 / Backend target directory */
 const BACKEND_TARGET = path.join(BUILD_TMP, "backend", "target");
 
@@ -34,6 +44,11 @@ const DESKTOP_TARGET = path.join(BUILD_TMP, "desktop", "target");
 /** 指定模块的编译产物目录 / Target directory for a given module */
 function moduleTarget(name) {
 	return path.join(BUILD_TMP, "modules", name, "target");
+}
+
+/** updater 的编译产物目录 / Target directory for the updater */
+function updaterTarget() {
+	return path.join(BUILD_TMP, "updater", "target");
 }
 
 /**
@@ -293,28 +308,87 @@ function nativeCargoEnv(extra = {}) {
 }
 
 /**
- * 对所有模块执行 cargo check。
- * Run `cargo check` for all modules.
+ * 对所有模块执行 cargo check + clippy（-D warnings 将 warning 视为错误）。
+ * 与 updater 一致按 crate 合并为一个步骤，逐模块先 check 后 clippy。
+ * Run `cargo check` + `cargo clippy` for all modules (warnings are errors via
+ * -D warnings). Folded into a single step per crate, consistent with the
+ * updater — check first, then clippy, module by module.
  */
 function checkModules() {
 	for (const name of listModules()) {
-		run(`cargo check --manifest-path "${path.join(MODULES_DIR, name, "Cargo.toml")}"`, {
+		const manifest = path.join(MODULES_DIR, name, "Cargo.toml");
+		run(`cargo check --manifest-path "${manifest}"`, {
+			env: nativeCargoEnv({ CARGO_TARGET_DIR: moduleTarget(name) }),
+		});
+		run(`cargo clippy --manifest-path "${manifest}" -- -D warnings`, {
 			env: nativeCargoEnv({ CARGO_TARGET_DIR: moduleTarget(name) }),
 		});
 	}
 }
 
 /**
- * 对所有模块执行 cargo clippy（-D warnings 将 warning 视为错误）。
- * Run `cargo clippy` for all modules (treat warnings as errors via -D warnings).
+ * 对 updater 执行 cargo check + clippy。crate 极小，合并为一个步骤。
+ * Run `cargo check` + `cargo clippy` for the updater. The crate is tiny,
+ * so both are folded into a single step.
  */
-function clippyModules() {
-	for (const name of listModules()) {
-		run(
-			`cargo clippy --manifest-path "${path.join(MODULES_DIR, name, "Cargo.toml")}" -- -D warnings`,
-			{ env: nativeCargoEnv({ CARGO_TARGET_DIR: moduleTarget(name) }) },
-		);
-	}
+function checkUpdater() {
+	run(`cargo check --manifest-path "${UPDATER_MANIFEST}"`, {
+		env: nativeCargoEnv({ CARGO_TARGET_DIR: updaterTarget() }),
+	});
+	run(`cargo clippy --manifest-path "${UPDATER_MANIFEST}" --bins -- -D warnings`, {
+		env: nativeCargoEnv({ CARGO_TARGET_DIR: updaterTarget() }),
+	});
+}
+
+/**
+ * 检查 stripchat-dl 共享下载引擎 crate。它不是任何 workspace 的成员，
+ * 作为 path 依赖被编译时**不会**继承 lint/fmt 检查——必须独立覆盖，
+ * 否则引擎内部的质量回归会成为盲区。
+ *
+ * Check the stripchat-dl shared download engine crate. It belongs to no
+ * workspace, and as a path dependency it is compiled WITHOUT inheriting
+ * lint/fmt checks — independent coverage is mandatory, or quality
+ * regressions inside the engine become a blind spot.
+ */
+function checkDl() {
+	run(`cargo check --manifest-path "${DL_MANIFEST}"`, {
+		env: nativeCargoEnv({ CARGO_TARGET_DIR: updaterTarget() }),
+	});
+	run(`cargo clippy --manifest-path "${DL_MANIFEST}" -- -D warnings`, {
+		env: nativeCargoEnv({ CARGO_TARGET_DIR: updaterTarget() }),
+	});
+}
+
+/**
+ * 构建 updater 的 StripchatRecorderUpdater 二进制（不构建测试 harness），
+ * 返回产物所在目录。updater 随 release zip 分发：更新时主程序从 zip 中
+ * 解出它执行真正的文件替换（详见 updater/src/main.rs）。
+ *
+ * Build the updater's StripchatRecorderUpdater binary (the test harness is NOT built)
+ * and return the artifact directory. The updater ships inside release zips:
+ * at update time the main app extracts it from the zip to perform the actual
+ * file replacement (see updater/src/main.rs).
+ *
+ * @param {"debug"|"release"} profile  Cargo 构建模式 / Cargo build profile
+ * @param {string|null} [cargoTarget]  Rust target triple；null 为宿主机原生 /
+ *                                     Rust target triple; null means native host
+ * @returns {string} 二进制所在目录 / Directory containing the binary
+ */
+function buildUpdater(profile, cargoTarget = null) {
+	const releaseFlag = profile === "release" ? " --release" : "";
+	const targetFlag = cargoTarget ? ` --target ${cargoTarget}` : "";
+	run(
+		`cargo build --manifest-path "${UPDATER_MANIFEST}" --bin StripchatRecorderUpdater${releaseFlag}${targetFlag}`,
+		{ env: nativeCargoEnv({ CARGO_TARGET_DIR: updaterTarget() }) },
+	);
+	return cargoTarget
+		? path.join(updaterTarget(), cargoTarget, profile)
+		: path.join(updaterTarget(), profile);
+}
+
+/** updater 二进制文件名（按当前宿主机平台）/ Updater binary file name for the current host */
+function updaterBinName() {
+	return process.platform === "win32" ? "StripchatRecorderUpdater.exe" : "StripchatRecorderUpdater";
 }
 
 /**
@@ -461,6 +535,11 @@ module.exports = {
 	DESKTOP_TARGET,
 	NESTED,
 	moduleTarget,
+	updaterTarget,
+	checkUpdater,
+	checkDl,
+	buildUpdater,
+	updaterBinName,
 	readDesktopIdentifier,
 	desktopAppDataDir,
 	listModules,
@@ -475,7 +554,6 @@ module.exports = {
 	collectBinaries,
 	listDir,
 	checkModules,
-	clippyModules,
 	buildModules,
 	copyDir,
 	installFrontend,

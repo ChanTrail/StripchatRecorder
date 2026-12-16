@@ -43,10 +43,21 @@ pub fn start_update_check(app_state: Arc<AppState>, emitter: Arc<dyn Emitter>) {
 
 		loop {
 			let settings = app_state.get_settings();
-			let proxy_url = settings.api_proxy_url;
+			let proxy_url =
+				crate::update::resolve_github_proxy(settings.community_proxy_url.as_deref());
 			let check_prerelease = crate::update::is_beta_version() || settings.check_prerelease;
 
-			match crate::update::fetch_latest_release(proxy_url.as_deref(), check_prerelease).await
+			// asset_kind 在此仅决定 download_url 匹配规则，本任务只比较版本号，
+			// 不使用下载链接，传 Server 即可
+			// asset_kind only controls download_url matching; this task compares
+			// versions only and never uses the download link, so Server is fine
+			match crate::update::fetch_latest_release(
+				proxy_url.as_deref(),
+				check_prerelease,
+				crate::update::AssetKind::Server,
+				settings.community_mirror_url.as_deref(),
+			)
+			.await
 			{
 				Ok(release) => {
 					let current = crate::update::APP_VERSION;

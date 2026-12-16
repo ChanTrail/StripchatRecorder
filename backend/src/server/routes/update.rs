@@ -14,7 +14,9 @@ pub async fn get_update_info(
 	AxumState(s): AxumState<ServerState>,
 ) -> ApiResult<crate::update::UpdateInfo> {
 	let settings = s.app_state.get_settings();
-	let proxy_url = settings.api_proxy_url;
+	// GitHub 访问代理解析：community_proxy_url，空则直连（语义见 resolve_github_proxy）/
+	// GitHub proxy resolution: community_proxy_url, direct when empty (see resolve_github_proxy)
+	let proxy_url = crate::update::resolve_github_proxy(settings.community_proxy_url.as_deref());
 	// beta 版本强制检查预发布，否则读取用户配置
 	// Force check_prerelease on beta builds; otherwise respect user setting
 	let check_prerelease = crate::update::is_beta_version() || settings.check_prerelease;
@@ -22,10 +24,14 @@ pub async fn get_update_info(
 	// 拉取失败如实报错：吞掉错误会让前端把「检查失败」误报成「已是最新」
 	// Propagate fetch errors: swallowing them would make the frontend
 	// report "already up to date" for what was actually a failed check.
-	let (release, asset_names) =
-		crate::update::fetch_latest_release_with_assets(proxy_url.as_deref(), check_prerelease)
-			.await
-			.map_err(|e| ApiError(format!("获取最新 Release 信息失败: {}", e)))?;
+	let (release, asset_names) = crate::update::fetch_latest_release_with_assets(
+		proxy_url.as_deref(),
+		check_prerelease,
+		crate::update::AssetKind::Server,
+		settings.community_mirror_url.as_deref(),
+	)
+	.await
+	.map_err(|e| ApiError(format!("获取最新 Release 信息失败: {}", e)))?;
 
 	Ok(Json(crate::update::UpdateInfo {
 		current_version: crate::update::APP_VERSION.to_string(),
@@ -68,19 +74,20 @@ pub async fn start_download(
 	{
 		let state = s.app_state.update_state.read();
 		match *state {
-			UpdateProgress::Downloading { .. } | UpdateProgress::Installing => {
+			UpdateProgress::Downloading { .. } | UpdateProgress::Installing { .. } => {
 				return Err(ApiError("更新下载已在进行中".to_string()));
 			}
 			_ => {}
 		}
 	}
 
-	let proxy_url = s.app_state.get_settings().api_proxy_url;
+	let settings = s.app_state.get_settings();
+	let proxy_url = crate::update::resolve_github_proxy(settings.community_proxy_url.as_deref());
 	let state_store = std::sync::Arc::clone(&s.app_state.update_state);
 	let emitter = std::sync::Arc::clone(&s.emitter);
 
 	// 异步启动，立即返回 / spawn async task, return immediately
-	tokio::spawn(crate::update::download_and_install(
+	tokio::spawn(crate::update::launch_update(
 		body.download_url,
 		proxy_url,
 		state_store,

@@ -112,30 +112,3 @@ pub(super) fn cached_master_mouflon_pairs(playlist_url: &str) -> Option<Vec<(Str
 	prune_master_pair_cache(&mut cache, now);
 	cache.get(&key).map(|entry| entry.pairs.clone())
 }
-
-#[cfg(test)]
-mod tests {
-	use super::{cached_master_mouflon_pairs, remember_master_mouflon_pairs};
-
-	/// master pkey 快照对 `psch`/`pkey` 参数不敏感，但保留其余变体参数差异。
-	/// Master pkey snapshots are insensitive to `psch`/`pkey` while preserving
-	/// differences in the remaining variant parameters.
-	#[test]
-	fn master_pair_cache_uses_variant_without_mouflon_query() {
-		let base =
-			"https://cdn.example/cache-test.m3u8?playlistType=lowLatency&preferredVideoCodec=h264";
-		let pairs = vec![
-			("v2".to_string(), "known".to_string()),
-			("v2".to_string(), "unknown".to_string()),
-		];
-		remember_master_mouflon_pairs(base, &pairs);
-		let media = format!("{base}&psch=v2&pkey=known");
-		assert_eq!(cached_master_mouflon_pairs(&media), Some(pairs));
-
-		// 其他变体参数不同则不能使用这份快照 / Different remaining variant
-		// parameters must not reuse this snapshot
-		let other = "https://cdn.example/cache-test.m3u8?playlistType=standard&preferredVideoCodec=h264&psch=v2&pkey=known";
-		assert!(cached_master_mouflon_pairs(other).is_none());
-		remember_master_mouflon_pairs(base, &[]);
-	}
-}

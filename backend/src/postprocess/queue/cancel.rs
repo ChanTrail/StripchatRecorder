@@ -52,9 +52,12 @@ impl PpQueue {
 		{
 			flag.store(true, Ordering::Relaxed);
 		}
-		// 唤醒等待并发许可的任务，让被取消者及时退出
-		// Wake tasks waiting for a concurrency permit so cancelled ones exit promptly
-		self.semaphore.wake_all();
+		// 唤醒派发器：排队中的被取消任务会在下一轮清扫中立即移除并释放 claim，
+		// 运行中的任务则由模块执行循环内的取消标志检查中止
+		// Wake the dispatcher: cancelled tasks still queued are swept out and their claims
+		// released on the next round; running tasks are aborted by the cancel-flag checks
+		// inside the module execution loop
+		self.notify_dispatcher();
 	}
 
 	/// 判断指定任务是否已被请求取消。

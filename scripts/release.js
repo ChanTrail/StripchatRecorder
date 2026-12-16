@@ -8,13 +8,15 @@
  * 4. 构建所有模块        → build_tmp/modules/<name>/target/release/
  * 5. 收集可执行文件      → build/
  *    build/
- *    ├── stripchat-recorder
+ *    ├── StripchatRecorder-Server     ← server 主程序 / server main program
+ *    ├── StripchatRecorderUpdater     ← 独立更新程序，自更新时从 zip 解出执行替换
  *    └── modules/
  *        ├── contact_sheet_*
  *        ├── filter_short_*
  *        ├── notify_discord_*
  *        └── notify_telegram_*
- * 6. 删除 build_tmp/
+ * 6. 构建并收集 updater   → build/StripchatRecorderUpdater
+ * 7. 删除 build_tmp/
  *
  * Usage: pnpm run build
  */
@@ -38,11 +40,13 @@ const {
 	collectBinaries,
 	listDir,
 	buildModules,
+	buildUpdater,
+	updaterBinName,
 	installFrontend,
 } = require("./common");
 
-const TOTAL = 6;
-header("Build", "check → frontend → backend → modules → collect → cleanup");
+const TOTAL = 7;
+header("Build", "check → frontend → backend → modules → collect → updater → cleanup");
 
 // ── Step 1: 检查 / Check ─────────────────────────────────────────────────────
 step(1, TOTAL, "Running checks");
@@ -103,8 +107,22 @@ for (const name of backendBins) {
 	console.log(`  ✓ build/${name}`);
 }
 
-// ── Step 6: 清理 / Cleanup ───────────────────────────────────────────────────
-step(6, TOTAL, "Cleanup");
+// ── Step 6: 构建并收集 updater / Build & collect the updater ─────────────────
+// updater 随 zip 分发：自更新时主程序从下载的 zip 中解出它（新版本的更新逻辑），
+// 由它在主程序退出后执行真正的文件替换。必须打进每个平台的 server zip。
+// The updater ships inside the zip: at update time the main app extracts it
+// (the NEW version's update logic) and it performs the actual file replacement
+// after the app exits. Must be included in every platform's server zip.
+step(6, TOTAL, "Building updater (release) → build/");
+const updaterBinDir = buildUpdater("release", cargoTarget);
+const updaterName = updaterBinName();
+const updaterDst = path.join(BUILD_OUT, updaterName);
+fs.copyFileSync(path.join(updaterBinDir, updaterName), updaterDst);
+if (process.platform !== "win32") fs.chmodSync(updaterDst, 0o755);
+console.log(`  ✓ build/${updaterName}`);
+
+// ── Step 7: 清理 / Cleanup ───────────────────────────────────────────────────
+step(7, TOTAL, "Cleanup");
 fs.rmSync(BUILD_TMP, { recursive: true, force: true });
 console.log("  ✓ build_tmp/ removed");
 

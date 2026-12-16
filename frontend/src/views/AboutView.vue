@@ -29,6 +29,7 @@ import {
 } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { call, on } from "@/lib/api";
+import { formatSize } from "@/utils/format";
 
 const { t } = useI18n();
 
@@ -73,8 +74,14 @@ interface UpdateInfo {
 // ── 后端推送的进度事件类型（与 Rust UpdateProgress serde tag 对应）────────
 type UpdateProgressState =
 	| { state: "idle" }
-	| { state: "downloading"; downloaded: number; total: number; pct: number | null }
-	| { state: "installing" }
+	| {
+			state: "downloading";
+			downloaded: number;
+			total: number;
+			pct: number | null;
+			speed: number;
+	  }
+	| { state: "installing"; extracted: number; total: number; pct: number | null }
 	| { state: "done" }
 	| { state: "error"; message: string };
 
@@ -221,7 +228,7 @@ async function startUpdate() {
 	const url = updateInfo.value?.release?.download_url;
 	if (!url) return;
 	// 初始状态 pct=0，进度条从 0 开始
-	updateProgress.value = { state: "downloading", downloaded: 0, total: 0, pct: 0 };
+	updateProgress.value = { state: "downloading", downloaded: 0, total: 0, pct: 0, speed: 0 };
 	try {
 		await call("start_update_download", { download_url: url });
 	} catch (e) {
@@ -559,13 +566,10 @@ onUnmounted(() => {
 										<!-- 下载中 -->
 										<span
 											v-else-if="updateProgress.state === 'downloading'"
-											class="text-xs text-muted-foreground"
+											class="text-xs text-muted-foreground flex items-center gap-1"
 										>
-											{{
-												t("about.downloadProgress", {
-													pct: updateProgress.pct ?? 0,
-												})
-											}}
+											<Loader2 class="size-3.5 animate-spin" />
+											{{ t("about.downloading") }}
 										</span>
 
 										<!-- 安装中 -->
@@ -605,22 +609,62 @@ onUnmounted(() => {
 										:style="{ width: `${updateProgress.pct ?? 0}%` }"
 									/>
 								</div>
-								<p class="mt-1 text-xs text-muted-foreground">
-									{{
-										t("about.downloadProgress", {
-											pct: updateProgress.pct ?? 0,
-										})
-									}}
+								<p
+									class="mt-1 flex min-h-4 items-baseline justify-between text-xs tabular-nums text-muted-foreground"
+								>
+									<!-- 左：字节量 · 瞬时速度；右：百分比——与 FFmpeg 下载一致 /
+									Left: bytes · instantaneous speed; right: percentage —
+									consistent with the FFmpeg download -->
+									<span>
+										{{
+											updateProgress.total > 0
+												? `${formatSize(updateProgress.downloaded)} / ${formatSize(updateProgress.total)}`
+												: formatSize(updateProgress.downloaded)
+										}}<template v-if="updateProgress.speed > 0">
+											· {{ formatSize(updateProgress.speed) }}/s</template
+										>
+									</span>
+									<span v-if="updateProgress.pct !== null"
+										>{{ updateProgress.pct }}%</span
+									>
 								</p>
 							</div>
 
 							<!-- 安装中提示 -->
 							<div
 								v-if="updateProgress.state === 'installing'"
-								class="border-t px-4 py-3 flex items-center gap-2 text-sm text-muted-foreground"
+								class="border-t px-4 py-3"
 							>
-								<Loader2 class="size-4 shrink-0 animate-spin" />
-								{{ t("about.installingHint") }}
+								<div class="flex items-center gap-2 text-sm text-muted-foreground">
+									<Loader2 class="size-4 shrink-0 animate-spin" />
+									{{ t("about.installingHint") }}
+								</div>
+								<!-- 解压进度条与字节行（与下载同款布局）/
+								Extraction progress bar and byte row (same layout as download) -->
+								<div
+									class="mt-2 w-full h-1.5 bg-muted rounded-full overflow-hidden"
+								>
+									<div
+										class="h-full bg-green-600 rounded-full transition-all duration-300"
+										:class="updateProgress.pct === null ? 'animate-pulse' : ''"
+										:style="{ width: `${updateProgress.pct ?? 0}%` }"
+									/>
+								</div>
+								<p
+									v-if="updateProgress.total > 0"
+									class="mt-1 flex min-h-4 items-baseline justify-between text-xs tabular-nums text-muted-foreground"
+								>
+									<span>
+										{{
+											updateProgress.total > 0
+												? `${formatSize(updateProgress.extracted)} / ${formatSize(updateProgress.total)}`
+												: formatSize(updateProgress.extracted)
+										}}
+									</span>
+									<span v-if="updateProgress.pct !== null"
+										>{{ updateProgress.pct }}%</span
+									>
+								</p>
 							</div>
 
 							<!-- 完成/重启 -->

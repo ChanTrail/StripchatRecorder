@@ -188,7 +188,9 @@
 			"resolution": "分辨率"
 		},
 		"group": {
-			"fileCount": "{count} 个文件"
+			"fileCount": "{count} 个文件",
+			"showMore": "显示更多（还有 {count} 个）",
+			"showAll": "全部显示"
 		},
 		"status": {
 			"recording": "录制中",
@@ -376,7 +378,7 @@
 		"write": "写",
 		"summary": {
 			"totalCpu": "总 CPU",
-			"ofAllCores": "占 {n} 核的 {pct}%",
+			"cores": "{n} 核",
 			"totalMem": "总内存",
 			"procCount": "进程数",
 			"gpu": "总 GPU",
@@ -396,7 +398,7 @@
 			"pid": "PID",
 			"role": "角色",
 			"cpu": "CPU",
-			"cpuHint": "100% = 单核满载，多核可超 100%",
+			"cpuHint": "占整机 CPU 的比例（与任务管理器同口径），100% = 全部核心满载",
 			"gpu": "GPU",
 			"gpuHint": "各 GPU 引擎利用率合计，可超 100%",
 			"vram": "显存",
@@ -546,12 +548,12 @@
 			"hint": "修改后按回车或点击其他区域确认"
 		},
 		"communityProxy": {
-			"label": "模块社区代理（下载社区模块文件，留空不使用）",
+			"label": "模块社区代理（GitHub 访问：社区模块下载与应用更新，留空不使用）",
 			"placeholder": "127.0.0.1:10808",
 			"hint": "修改后按回车或点击其他区域确认"
 		},
 		"communityMirror": {
-			"label": "模块社区加速站（在 GitHub 地址前加前缀，留空不使用）",
+			"label": "GitHub 加速站（在 GitHub 地址前加前缀，作用于模块/FFmpeg/应用更新，留空不使用）",
 			"placeholder": "ghproxy.com",
 			"hint": "同时填写模块社区代理与加速站时，将通过模块社区代理访问加速站"
 		},
@@ -920,6 +922,7 @@
 		"updateNone": "已是最新版本",
 		"updateFailed": "检查更新失败",
 		"download": "下载更新",
+		"downloading": "下载中，请稍候…",
 		"downloadProgress": "下载中 {pct}%",
 		"downloadProgressBytes": "下载中 {mb} MB…",
 		"downloadDone": "下载完成",
@@ -928,8 +931,8 @@
 		"downloadNoAsset": "当前平台暂无可用安装包，请前往 GitHub 手动下载",
 		"installing": "安装中，请稍候…",
 		"installingHint": "正在解压并替换程序文件",
-		"updateDone": "更新完成，正在重启…",
-		"updateDoneHint": "服务器即将重启，页面将自动重新连接",
+		"updateDone": "更新已接管，程序即将退出…",
+		"updateDoneHint": "更新已就绪，程序即将自动重启",
 		"updateError": "更新失败：{message}",
 		"updateStart": "开始更新",
 		"changelog": "更新日志",

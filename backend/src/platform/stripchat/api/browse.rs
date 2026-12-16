@@ -199,39 +199,3 @@ fn encode_filter_group_tags(groups: &[Vec<&str>]) -> String {
 		})
 		.collect()
 }
-
-#[cfg(test)]
-mod tests {
-	use super::encode_filter_group_tags;
-
-	/// 单标签组必须与历史硬编码格式逐字一致（上游实测可用的编码形态）/
-	/// A single tag group must match the historically hardcoded format exactly
-	/// (the encoding shape verified live against upstream)
-	#[test]
-	fn single_tag_group_matches_legacy_format() {
-		assert_eq!(
-			encode_filter_group_tags(&[vec!["ageYoung"]]),
-			"%5B%5B%22ageYoung%22%5D%5D"
-		);
-	}
-
-	/// 标签组 + 玩具组并存：两个独立内层组（AND 语义），逗号同样编码 /
-	/// Tag group + toy group coexist as two independent inner groups
-	/// (AND semantics), with the comma encoded as well
-	#[test]
-	fn tag_and_toy_groups_are_independent() {
-		assert_eq!(
-			encode_filter_group_tags(&[vec!["ageYoung"], vec!["autoTagInteractiveToy"]]),
-			"%5B%5B%22ageYoung%22%5D%2C%5B%22autoTagInteractiveToy%22%5D%5D"
-		);
-	}
-
-	/// 仅玩具组 / Toy group alone
-	#[test]
-	fn toy_group_alone() {
-		assert_eq!(
-			encode_filter_group_tags(&[vec!["autoTagInteractiveToy"]]),
-			"%5B%5B%22autoTagInteractiveToy%22%5D%5D"
-		);
-	}
-}

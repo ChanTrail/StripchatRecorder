@@ -151,11 +151,13 @@ const roleClass: Record<Role, string> = {
 
 /** 进程数 / Process count */
 const procCount = computed(() => snapshot.value?.processes.length ?? 0);
-/** 总 CPU 占全部核心的比例（0–100）/ Tree CPU as share of all cores (0–100) */
+/** 总 CPU 占整机的比例（0–100；后端已按整机口径归一，直接取用）/
+	Tree CPU as share of the whole machine (0–100; the backend already
+	normalizes to the whole-machine scale — use as-is) */
 const totalCpuShare = computed(() => {
 	const s = snapshot.value;
-	if (!s || !s.cpu_count) return 0;
-	return s.total_cpu_pct / s.cpu_count;
+	if (!s) return 0;
+	return s.total_cpu_pct;
 });
 
 /** GPU 单元格悬停文本：附上显存（若有）/ GPU cell tooltip: append VRAM when known */
@@ -176,7 +178,7 @@ async function loop() {
 		error.value = null;
 		lastRunAt.value = Date.now();
 		history.value.push({
-			cpu: s.cpu_count ? s.total_cpu_pct / s.cpu_count : 0,
+			cpu: s.total_cpu_pct,
 			mem: s.total_mem_bytes,
 			// null（平台不支持/全树无 GPU 活动）按 0 画线，数值仍显示 — /
 			// null (unsupported/idle) draws as 0; the label still shows —
@@ -268,12 +270,7 @@ onUnmounted(() => {
 						<div class="text-lg font-semibold tabular-nums leading-tight">
 							{{ snapshot ? snapshot.total_cpu_pct.toFixed(1) + "%" : "—" }}
 							<span v-if="snapshot" class="text-xs font-normal text-muted-foreground">
-								{{
-									t("usagePage.summary.ofAllCores", {
-										n: snapshot.cpu_count,
-										pct: totalCpuShare.toFixed(1),
-									})
-								}}
+								{{ t("usagePage.summary.cores", { n: snapshot.cpu_count }) }}
 							</span>
 						</div>
 					</div>

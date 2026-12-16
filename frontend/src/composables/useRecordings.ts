@@ -58,15 +58,54 @@ export function useRecordings() {
 	const selected = ref<Set<string>>(new Set());
 	/** 已折叠的分组用户名集合 / Set of collapsed group usernames */
 	const collapsedGroups = ref<Set<string>>(new Set());
+	/**
+	 * 各分组当前渲染的行数上限（渐进披露）。大库存量下 DOM 节点数直接决定交互
+	 * 延迟——实测 3072 行全渲染产生 ~15.7 万节点，任意点击的渲染耗时 1.6-2.6 秒。
+	 * 展开的大分组只渲染前 INITIAL_VISIBLE_ROWS 行，其余通过"显示更多"按需追加。
+	 *
+	 * Per-group render row caps (progressive disclosure). DOM node count directly
+	 * determines interaction latency at library scale — measured: 3072 fully-rendered
+	 * rows produce ~157k nodes and any click takes 1.6-2.6 s to paint. Expanded large
+	 * groups render only the first INITIAL_VISIBLE_ROWS rows; the rest append on demand.
+	 */
+	const visibleCounts = ref<Record<string, number>>({});
 	/** 当前排序字段 / Current sort key */
 	const sortKey = ref<SortKey>("started_at");
 	/** 当前排序方向 / Current sort direction */
 	const sortDir = ref<SortDir>("desc");
 
+	/** 是否有 load 正在进行（并发守卫）/ Whether a load is in flight (concurrency guard) */
+	let loadInFlight = false;
+	/** 在 load 进行中是否又有新的加载请求（尾随重跑标记）/ Whether another load was requested mid-flight (trailing rerun flag) */
+	let loadQueued = false;
 	/** 计时器句柄：每秒递增录制时长 / Timer handle: increments recording duration every second */
 	let tickTimer: ReturnType<typeof setInterval> | null = null;
 	/** 计时器句柄：防抖刷新文件列表 / Timer handle: debounced file list refresh */
 	let dirRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+	/**
+	 * 后台重载的最小间隔（毫秒）：距上次加载开始不足该间隔时，循环迭代先补足等待。
+	 * 后处理churn期间每个任务完成事件、目录 watcher 事件都会触发全量重载——
+	 * 不设下限时重载首尾相接（每次都对几千条对象做深度响应式转换 + v-for diff），
+	 * 主线程永远占满、点击完全无响应，而服务端也在磁盘争抢下车队化（实测单请求
+	 * 可达 28 秒）。2 秒节奏把主线程占用降到个位数百分比，新产物/状态最迟
+	 * ~2-3 秒可见，事件驱动的新鲜度不受实质影响。
+	 *
+	 * Minimum interval (ms) between background reloads: loop iterations first
+	 * top up the wait when the previous load started less than this long ago.
+	 * During post-processing churn every task-completion event and every
+	 * dir-watcher event triggers a full reload — unthrottled, reloads run
+	 * back-to-back (each performing deep reactive conversion of thousands of
+	 * objects plus v-for diffing), permanently saturating the main thread so
+	 * clicks never get through, while server-side requests convoy under disk
+	 * contention (measured up to 28s for one request). A 2-second cadence
+	 * drops main-thread utilization to single-digit percent; new outputs and
+	 * states surface within ~2-3s at worst, leaving event-driven freshness
+	 * effectively intact.
+	 */
+	const MIN_LOAD_INTERVAL_MS = 2000;
+	/** 上次加载开始的时间戳（epoch ms），0 表示从未加载 / Timestamp (epoch ms) of the last load start; 0 = never loaded */
+	let lastLoadStartAt = 0;
 
 	function toggleSort(key: SortKey) {
 		if (sortKey.value === key) {
@@ -133,8 +172,13 @@ export function useRecordings() {
 	}
 
 	function setFileChecked(path: string) {
-		if (selected.value.has(path)) selected.value.delete(path);
-		else selected.value.add(path);
+		// 替换式更新（一致性；单项成本同样从响应式记账中省掉）
+		// Replacement-style update (for consistency; even single items save the
+		// reactive bookkeeping cost)
+		const next = new Set(selected.value);
+		if (next.has(path)) next.delete(path);
+		else next.add(path);
+		selected.value = next;
 	}
 
 	function getGroupChecked(group: Group): boolean | "indeterminate" {
@@ -149,8 +193,17 @@ export function useRecordings() {
 	function setGroupChecked(group: Group) {
 		const selectable = group.files.filter((f) => !f.is_recording);
 		const allSel = selectable.every((f) => selected.value.has(f.path));
-		if (allSel) selectable.forEach((f) => selected.value.delete(f.path));
-		else selectable.forEach((f) => selected.value.add(f.path));
+		// 批量替换而非逐项 mutation：对响应式 Set 逐项 add/delete 会为每一项
+		// 触发完整的依赖记账——3072 项分组实测单次点击 ~550ms；构造新集合再整体
+		// 替换只触发一次响应式通知，成本降为毫秒级。
+		// Batch-replace instead of per-item mutation: each add/delete on a reactive
+		// Set triggers full dependency bookkeeping per item — measured ~550 ms per
+		// click on a 3072-item group; building a new set and replacing wholesale
+		// fires one reactive notification, cutting the cost to milliseconds.
+		const next = new Set(selected.value);
+		if (allSel) selectable.forEach((f) => next.delete(f.path));
+		else selectable.forEach((f) => next.add(f.path));
+		selected.value = next;
 	}
 
 	function getAllChecked(): boolean | "indeterminate" {
@@ -165,8 +218,11 @@ export function useRecordings() {
 	function setAllChecked() {
 		const selectable = allSelectableFiles.value;
 		const allSel = selectable.every((f) => selected.value.has(f.path));
-		if (allSel) selectable.forEach((f) => selected.value.delete(f.path));
-		else selectable.forEach((f) => selected.value.add(f.path));
+		// 批量替换（原因见 setGroupChecked）/ Batch replacement (see setGroupChecked)
+		const next = new Set(selected.value);
+		if (allSel) selectable.forEach((f) => next.delete(f.path));
+		else selectable.forEach((f) => next.add(f.path));
+		selected.value = next;
 	}
 
 	function toggleGroup(username: string) {
@@ -174,21 +230,110 @@ export function useRecordings() {
 		else collapsedGroups.value.add(username);
 	}
 
+	/** 展开大分组时首轮渲染的行数 / Rows rendered initially when a large group is expanded */
+	const INITIAL_VISIBLE_ROWS = 50;
+	/** 每次"显示更多"追加的行数 / Rows appended per "show more" click */
+	const MORE_ROWS_STEP = 200;
+
+	/**
+	 * 分组当前应渲染的文件子集（渐进披露）。
+	 * The file subset a group should currently render (progressive disclosure).
+	 *
+	 * Params：
+	 * - `group` (`Group`)：目标分组 / Target group
+	 */
+	function visibleGroupFiles(group: Group): RecordingFile[] {
+		const cap = visibleCounts.value[group.username] ?? INITIAL_VISIBLE_ROWS;
+		return group.files.slice(0, cap);
+	}
+
+	/**
+	 * 分组中尚未渲染的文件数。
+	 * Files not yet rendered in a group.
+	 *
+	 * Params：
+	 * - `group` (`Group`)：目标分组 / Target group
+	 */
+	function hiddenGroupCount(group: Group): number {
+		const cap = visibleCounts.value[group.username] ?? INITIAL_VISIBLE_ROWS;
+		return Math.max(0, group.files.length - cap);
+	}
+
+	/**
+	 * 追加渲染更多行。
+	 * Render additional rows.
+	 *
+	 * Params：
+	 * - `username` (`string`)：分组用户名 / Group username
+	 */
+	function showMoreRows(username: string) {
+		const cur = visibleCounts.value[username] ?? INITIAL_VISIBLE_ROWS;
+		visibleCounts.value = { ...visibleCounts.value, [username]: cur + MORE_ROWS_STEP };
+	}
+
+	/**
+	 * 渲染该分组全部行（注意：超大分组会显著增加 DOM 规模）。
+	 * Render all rows of a group (warning: very large groups inflate DOM scale significantly).
+	 *
+	 * Params：
+	 * - `username` (`string`)：分组用户名 / Group username
+	 */
+	function showAllRows(username: string, total: number) {
+		visibleCounts.value = { ...visibleCounts.value, [username]: total };
+	}
+
 	/**
 	 * 从后端加载录制文件列表，并重建计时器状态。
+	 *
+	 * 并发守卫：大库存量下单次加载可达数百毫秒，而后处理 churn 期间事件驱动的
+	 * 刷新间隔仅数百毫秒——无守卫时稳定态会有 ~2 个重叠请求（叠加 sse-lagged
+	 * 直达调用更多），每个请求都让服务端重复扫描+序列化。串行化后任何时刻最多
+	 * 一个请求在飞；在飞期间到达的请求合并为一次尾随重跑（因为首次加载期间的
+	 * 数据变化需要重新拉取才能反映）。
+	 *
 	 * Load recording file list from backend and rebuild timer state.
+	 *
+	 * Concurrency guard: with large libraries a single load can take hundreds of
+	 * milliseconds while event-driven refreshes during pp churn arrive at similar
+	 * intervals — unguarded, the steady state holds ~2 overlapping requests (plus
+	 * direct sse-lagged calls), each making the server re-scan and re-serialize.
+	 * Serialized, at most one request is in flight at any time; requests arriving
+	 * mid-flight coalesce into one trailing rerun (needed because data changed
+	 * during the first load).
 	 */
 	async function load() {
-		loading.value = true;
+		if (loadInFlight) {
+			loadQueued = true;
+			return;
+		}
+		loadInFlight = true;
 		try {
-			files.value = await call<RecordingFile[]>("list_recordings");
-			rebuildElapsed();
-			const paths = new Set(files.value.map((f) => f.path));
-			for (const p of selected.value) {
-				if (!paths.has(p)) selected.value.delete(p);
-			}
+			do {
+				loadQueued = false;
+				// 最小间隔节流：距上次开始不足 2s 时先补足等待，churn 期间重载
+				// 定速为 0.5 次/秒封顶；首次加载 lastLoadStartAt=0 不等待。
+				// Min-interval throttling: when the previous load started less than
+				// 2s ago, top up the wait first — reloads are capped at 0.5/s during
+				// churn; the first load (lastLoadStartAt=0) never waits.
+				const throttleWait = MIN_LOAD_INTERVAL_MS - (Date.now() - lastLoadStartAt);
+				if (throttleWait > 0) {
+					await new Promise((r) => setTimeout(r, throttleWait));
+				}
+				lastLoadStartAt = Date.now();
+				loading.value = true;
+				try {
+					files.value = await call<RecordingFile[]>("list_recordings");
+					rebuildElapsed();
+					const paths = new Set(files.value.map((f) => f.path));
+					for (const p of selected.value) {
+						if (!paths.has(p)) selected.value.delete(p);
+					}
+				} finally {
+					loading.value = false;
+				}
+			} while (loadQueued);
 		} finally {
-			loading.value = false;
+			loadInFlight = false;
 		}
 	}
 
@@ -253,6 +398,10 @@ export function useRecordings() {
 		toggleSort,
 		sortIcon,
 		toggleGroup,
+		visibleGroupFiles,
+		hiddenGroupCount,
+		showMoreRows,
+		showAllRows,
 		getFileChecked,
 		setFileChecked,
 		getGroupChecked,

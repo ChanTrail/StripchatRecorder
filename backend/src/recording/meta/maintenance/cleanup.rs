@@ -341,6 +341,16 @@ pub(super) fn cleanup_stale_tmp(
 /// 运行模块的组件（状态监控、维护调度、录制）启动之前调用：两端都在启动迁移阶段调用。
 /// 代价：Telegram 上传失败后保留的分片不再能跨重启复用，下次重试会重新切割（流复制，较快）。
 ///
+/// **非阻塞实现（rename-trash）**：递归删除大量残留文件可能耗时数秒甚至数分钟，
+/// 若在启动关键路径上同步执行会推迟 HTTP 监听/主窗口显示。因此本函数只做两个毫秒级
+/// 操作——把 `tmp` 原子重命名为同卷内的 `tmp.trash.{pid}.{nanos}`（rename 在同卷内
+/// 只是目录项变更），再立即重建空的 `tmp`——随后由后台线程递归删除 trash 目录。
+/// 之后启动的后处理任务在全新的空 tmp 里工作，与 trash 删除零竞争，因此无需等待
+/// 删除完成，"在任何组件启动前清空 tmp"的语义由 rename 本身保证。rename 失败
+/// （如 Windows 上外部程序占用句柄）时保留现状并记录警告，残留文件由定时清理的
+/// 1 小时阈值兜底回收。后台线程同时清理之前启动删除被崩溃打断而残留的 `tmp.trash.*`
+/// 目录；线程为 detached，进程提前退出时剩余垃圾由下次启动接着清理。
+///
 /// Clear everything in the tmp directory (`exe_dir()/tmp`) at program startup, keeping the
 /// tmp root itself.
 ///
@@ -351,59 +361,162 @@ pub(super) fn cleanup_stale_tmp(
 /// scheduler, recording) starts: both ends call it during the startup migration phase.
 /// Trade-off: split parts kept after a failed Telegram upload can no longer be reused across a
 /// restart; the next retry re-splits (stream copy, fairly fast).
-pub fn cleanup_tmp_on_startup() -> usize {
+///
+/// **Non-blocking implementation (rename-trash)**: recursively deleting many leftover files
+/// can take seconds or even minutes; doing it synchronously on the startup critical path
+/// would delay the HTTP listener / main window. This function therefore performs only two
+/// millisecond-scale operations — atomically renaming `tmp` to `tmp.trash.{pid}.{nanos}` on
+/// the same volume (a rename within one volume is just a directory-entry change) and
+/// immediately recreating an empty `tmp` — then a background thread recursively deletes the
+/// trash directory. Post-processing tasks started afterwards work in a fresh empty tmp with
+/// zero contention against the trash deletion, so there is no need to wait for it: the
+/// "tmp is empty before any component starts" semantic is guaranteed by the rename itself.
+/// When the rename fails (e.g. a handle held by an external program on Windows), everything
+/// is left in place with a warning, and the leftovers are reaped later by the scheduled
+/// cleanup's 1-hour threshold. The background thread also removes `tmp.trash.*` directories
+/// left behind when a previous startup deletion was interrupted by a crash; the thread is
+/// detached, so if the process exits early the remaining trash is picked up by the next launch.
+pub fn cleanup_tmp_on_startup() {
 	cleanup_tmp_on_startup_in(&crate::config::app_state::exe_dir().join("tmp"))
 }
 
-/// [`cleanup_tmp_on_startup`] 的实现，作用于指定 tmp 目录，返回删除的文件数。
-/// Implementation of [`cleanup_tmp_on_startup`] for the given tmp dir; returns the number of
-/// files removed.
-fn cleanup_tmp_on_startup_in(tmp: &Path) -> usize {
-	let Ok(entries) = std::fs::read_dir(tmp) else {
-		return 0;
+/// 回收站的目录名前缀（`{prefix}{pid}.{nanos}`），与 tmp 同目录、同卷。
+/// Trash directory name prefix (`{prefix}{pid}.{nanos}`), located next to tmp on the same volume.
+const TMP_TRASH_PREFIX: &str = "tmp.trash.";
+
+/// [`cleanup_tmp_on_startup`] 的实现，作用于指定 tmp 目录。
+///
+/// 调用后立即返回，实际的递归删除在后台线程进行；返回时 `tmp` 要么是新建的
+/// 空目录（rename 成功），要么保持原样（rename 失败或本来就不存在）。
+///
+/// Implementation of [`cleanup_tmp_on_startup`] for the given tmp dir.
+///
+/// Returns immediately; the actual recursive deletion runs on a background thread. On return,
+/// `tmp` is either a freshly created empty directory (rename succeeded) or untouched
+/// (rename failed or tmp didn't exist).
+///
+/// Params：
+/// - `tmp` (`&Path`)：待清空的 tmp 目录路径 / Path of the tmp directory to clear
+fn cleanup_tmp_on_startup_in(tmp: &Path) {
+	let Some(parent) = tmp.parent() else {
+		return;
 	};
-	let mut removed_count = 0usize;
-	let mut removed_bytes = 0u64;
-	for entry in entries.flatten() {
-		let path = entry.path();
-		// 不跟随符号链接 / Don't follow symlinks
-		let Ok(meta) = std::fs::symlink_metadata(&path) else {
-			continue;
-		};
-		let (result, count, bytes) = if meta.is_dir() {
-			let mut files = Vec::new();
-			collect_files_recursive(&path, &mut files);
-			let bytes: u64 = files.iter().map(|(_, s, _)| s).sum();
-			(std::fs::remove_dir_all(&path), files.len(), bytes)
-		} else {
-			(std::fs::remove_file(&path), 1, meta.len())
-		};
-		match result {
-			Ok(()) => {
-				removed_count += count;
-				removed_bytes += bytes;
+
+	// 收集历史残留的 trash 目录（上次启动的后台删除被崩溃打断）。
+	// 只认 `{prefix}*` 且为目录的条目，删错的风险为零。
+	// Collect leftover trash directories (a previous startup's background deletion was
+	// interrupted by a crash). Only entries that are directories and start with the
+	// prefix match, so there is no risk of picking up unrelated entries.
+	let mut trash_dirs: Vec<std::path::PathBuf> = Vec::new();
+	if let Ok(entries) = std::fs::read_dir(parent) {
+		for entry in entries.flatten() {
+			let path = entry.path();
+			if path.is_dir()
+				&& path
+					.file_name()
+					.and_then(|n| n.to_str())
+					.is_some_and(|n| n.starts_with(TMP_TRASH_PREFIX))
+			{
+				trash_dirs.push(path);
 			}
-			Err(e) => tracing::warn!(
-				"{}",
-				crate::tl!(
-					"maintenance.tmpStartupDeleteFailed",
-					path = path.display(),
-					error = e
-				)
-			),
 		}
 	}
-	if removed_count > 0 {
-		tracing::info!(
-			"{}",
-			crate::tl!(
-				"maintenance.tmpStartupCleanup",
-				count = removed_count,
-				mb = format!("{:.1}", removed_bytes as f64 / 1024.0 / 1024.0)
-			)
-		);
+
+	// 把 tmp 整体 rename 为本次启动专属的新 trash 目录（同卷内毫秒级原子操作）。
+	// 命名带 pid 与纳秒时间戳，保证多次启动之间不会撞名。
+	// Rename tmp into a fresh trash directory unique to this launch (a millisecond-scale
+	// atomic operation within one volume). The name carries the pid and a nanosecond
+	// timestamp so repeated launches never collide.
+	if tmp.exists() {
+		let nanos = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|d| d.as_nanos())
+			.unwrap_or(0);
+		let trash = parent.join(format!("{TMP_TRASH_PREFIX}{}.{nanos}", std::process::id()));
+		match std::fs::rename(tmp, &trash) {
+			Ok(()) => {
+				trash_dirs.push(trash);
+				// 立即重建空的 tmp：之后启动的模块按原路径写入，与 trash 删除零竞争
+				// Recreate an empty tmp right away: modules started later write to the
+				// original path with zero contention against the trash deletion
+				if let Err(e) = std::fs::create_dir_all(tmp) {
+					tracing::warn!(
+						"{}",
+						crate::tl!(
+							"maintenance.tmpStartupRecreateFailed",
+							path = tmp.display(),
+							error = e
+						)
+					);
+				}
+			}
+			Err(e) => {
+				// rename 失败（如 Windows 上外部程序持有 tmp 内句柄）：保留现状，
+				// 残留文件由定时清理的 1 小时阈值兜底回收，不阻塞启动。
+				// Rename failed (e.g. an external program holds a handle inside tmp on
+				// Windows): leave everything in place; leftovers are reaped by the
+				// scheduled cleanup's 1-hour threshold instead of blocking startup.
+				tracing::warn!(
+					"{}",
+					crate::tl!(
+						"maintenance.tmpStartupRenameFailed",
+						path = tmp.display(),
+						error = e
+					)
+				);
+			}
+		}
 	}
-	removed_count
+
+	if trash_dirs.is_empty() {
+		return;
+	}
+
+	// 后台线程递归删除所有 trash 目录（detached：进程提前退出时剩余垃圾下次启动接着删）。
+	// 用 std::thread 而非 tokio：本函数在启动关键路径上同步调用，调用方可能尚未进入
+	// tokio 上下文（如单元测试），且删除是纯阻塞 IO，不需要占用 runtime 的 blocking 池。
+	// Recursively delete every trash directory on a background thread (detached: if the
+	// process exits early the remaining trash is picked up on the next launch).
+	// std::thread is used instead of tokio because this function is called synchronously
+	// on the startup critical path where a tokio context may not exist yet (e.g. unit
+	// tests), and deletion is pure blocking IO that needn't occupy the runtime's blocking pool.
+	std::thread::spawn(move || {
+		let mut removed_count = 0usize;
+		let mut removed_bytes = 0u64;
+		for trash in &trash_dirs {
+			// 统计仅用于日志：先递归收集文件数与字节数，再整体删除
+			// Accounting is only for the log line: collect file count and bytes
+			// recursively first, then remove the whole tree
+			let mut files = Vec::new();
+			collect_files_recursive(trash, &mut files);
+			let count = files.len();
+			let bytes: u64 = files.iter().map(|(_, s, _)| *s).sum();
+			match std::fs::remove_dir_all(trash) {
+				Ok(()) => {
+					removed_count += count;
+					removed_bytes += bytes;
+				}
+				Err(e) => tracing::warn!(
+					"{}",
+					crate::tl!(
+						"maintenance.tmpStartupDeleteFailed",
+						path = trash.display(),
+						error = e
+					)
+				),
+			}
+		}
+		if removed_count > 0 {
+			tracing::info!(
+				"{}",
+				crate::tl!(
+					"maintenance.tmpStartupCleanup",
+					count = removed_count,
+					mb = format!("{:.1}", removed_bytes as f64 / 1024.0 / 1024.0)
+				)
+			);
+		}
+	});
 }
 
 /// 递归收集目录下所有文件及其元数据。

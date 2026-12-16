@@ -146,8 +146,13 @@ pub struct Settings {
 	/// Mouflon Keys sync Worker auth token (corresponds to Worker's AUTH_TOKEN env var)
 	#[serde(default)]
 	pub mouflon_sync_token: Option<String>,
-	/// 社区模块代理地址（用于下载模块文件，留空不使用）
-	/// Community module proxy URL (for downloading module files, empty = disabled)
+	/// 社区模块代理地址（GitHub 访问通道：下载社区模块文件 + 应用更新的
+	/// 版本检查与 zip 下载，见 update::resolve_github_proxy）。留空 = 直连，
+	/// 不回退 `api_proxy_url`——那是 Stripchat API 的专用代理，与 GitHub 无关。
+	/// Community module proxy URL (the GitHub access channel: community module
+	/// downloads + the app update version check and zip download — see
+	/// update::resolve_github_proxy). Empty = direct connection, no fallback to
+	/// `api_proxy_url` — that one is Stripchat-API-specific and unrelated to GitHub.
 	#[serde(default)]
 	pub community_proxy_url: Option<String>,
 	/// 社区模块镜像站地址（在 github.com URL 前加前缀，如 https://mirror.com/https://github.com/...）

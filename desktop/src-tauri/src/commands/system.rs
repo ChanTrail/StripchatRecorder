@@ -27,23 +27,15 @@ pub async fn get_disk_space(state: State<'_, DesktopState>) -> CmdResult<serde_j
 	let settings = state.app_state.get_settings();
 	let output_dir = settings.output_dir.clone();
 
-	// 取 segment_merge 节点的自定义输出目录（若已配置）
-	// Take the segment_merge node's custom output directory (if configured)
-	let merge_dir = {
-		let pipeline = state.app_state.get_pipeline();
-		pipeline
-			.nodes
-			.iter()
-			.find(|n| {
-				(n.module_id
-					== stripchat_recorder_lib::postprocess::pipeline::SEGMENT_MERGE_MODULE_ID)
-					&& n.enabled
-			})
-			.and_then(|n| n.params.get("output_dir"))
-			.and_then(|v| v.as_str())
-			.filter(|s| !s.is_empty())
-			.map(|s| s.to_string())
-	};
+	// 已启用 segment_merge 节点的自定义输出目录（解析逻辑在 PipelineConfig 统一实现，
+	// 含 trim——此前 Desktop 漏掉 trim，纯空白 output_dir 会产生垃圾路径）
+	// Custom output dir of the enabled segment_merge node (resolution unified on
+	// PipelineConfig, including trim — the desktop previously missed trimming, so a
+	// whitespace-only output_dir produced a garbage path)
+	let merge_dir = state
+		.app_state
+		.get_pipeline()
+		.enabled_segment_merge_output_dir();
 
 	let result = tokio::task::spawn_blocking(move || {
 		get_disk_space_entries(&output_dir, merge_dir.as_deref())
@@ -54,20 +46,26 @@ pub async fn get_disk_space(state: State<'_, DesktopState>) -> CmdResult<serde_j
 	Ok(serde_json::to_value(result).unwrap())
 }
 
-/// 获取系统信息：CPU 逻辑核数，以及并发上限（核数 × 2，至少为 1）。
+/// 获取系统信息：CPU 逻辑核数及后处理并发上限。
 ///
-/// Get system info: the logical CPU count and the concurrency caps
-/// (cores × 2, at least 1).
+/// 与 Server 端一致：上限 = 逻辑核数（与后端 `resolve_concurrency` 的钳制一致，
+/// 此前 Desktop 错用核数 × 2 导致 UI 允许设置超出实际生效值的并发）；残留的
+/// `maxConcurrentCap` 字段一并移除（前端从未消费）。
+///
+/// Get system info: the logical CPU count and the pp concurrency cap.
+///
+/// Consistent with the server: cap = logical core count (matching the backend
+/// `resolve_concurrency` clamp — the desktop previously used cores × 2, letting
+/// the UI accept concurrency values beyond what actually takes effect); the
+/// leftover `maxConcurrentCap` field is removed (never consumed by the frontend).
 #[tauri::command]
 pub async fn get_system_info() -> CmdResult<serde_json::Value> {
 	let cpu_count = std::thread::available_parallelism()
 		.map(|n| n.get())
 		.unwrap_or(1);
-	let cap = (cpu_count * 2).max(1);
 	Ok(serde_json::json!({
 		"cpuCount": cpu_count,
-		"maxPpConcurrentCap": cap,
-		"maxConcurrentCap": cap,
+		"maxPpConcurrentCap": cpu_count.max(1),
 	}))
 }
 

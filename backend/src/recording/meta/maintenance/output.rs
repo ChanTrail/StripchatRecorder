@@ -106,6 +106,29 @@ pub async fn maintain_output_dir(
 		move || {
 			let merge_extra = segment_merge_output_dir(&app_state);
 			let extra_refs: Vec<&Path> = merge_extra.iter().map(|p| p.as_path()).collect();
+
+			// 先清扫删除主播时遗留的 `.trash-` 暂存目录（进程在后台删除中途崩溃时产生）。
+			// 必须在 ensure_meta_files 之前执行：trash 虽以 `.` 开头会被扫描跳过，但及早
+			// 回收磁盘空间；扫描根为输出目录、segment_merge 自定义输出目录与 meta 根目录。
+			// Sweep `.trash-` staging directories left by streamer deletion first (created
+			// when the process crashes mid-background-delete). Must run before
+			// ensure_meta_files: trash entries start with `.` and are skipped by the scan,
+			// but reclaiming the disk space early is worthwhile; the swept roots are the
+			// output directory, the segment_merge custom output directory and the meta root.
+			{
+				let meta_root = crate::recording::meta::meta_dir();
+				let mut sweep_roots: Vec<&Path> = vec![output_dir.as_path(), meta_root.as_path()];
+				sweep_roots.extend(extra_refs.iter().copied());
+				let swept = crate::recording::streamer_data::sweep_streamer_trash(&sweep_roots);
+				if swept > 0 {
+					tracing::info!(
+						"维护扫描：清扫 {} 个删除主播残留的 trash 项 / maintenance: swept {} leftover streamer-deletion trash entries",
+						swept,
+						swept
+					);
+				}
+			}
+
 			let pp_pending =
 				ensure_meta_files(&output_dir, &extra_refs, &app_state, &recorder, is_startup);
 			let pipeline = app_state.get_pipeline();
@@ -275,19 +298,24 @@ pub async fn maintain_output_dir(
 			})
 			.await;
 		} else {
-			// 同时启动所有任务，由信号量控制实际并发度；任务在后台运行，本次维护不再等待
+			// 触发只做入队（微秒级），全部路径在单个 blocking 线程里依次提交即可——
+			// 既保持 started_at 升序的 FIFO 派发顺序，又避免大批量重触发时产生大量
+			// 短命线程。任务排队与执行由派发器在后台按并发许可进行，本次维护不再等待
 			// 它们完成（幂等由录制身份 claim 保证），因此后续空目录清理与 tmp 清理可能与
 			// 后处理并行，空目录清理靠最小年龄保护（见 segment_merge::startup_remove_empty_dirs）
-			// Launch all tasks concurrently; the semaphore controls actual parallelism. The tasks
-			// run in the background and this pass no longer waits for them (idempotency is
+			// Triggering only enqueues (microseconds), so all paths are submitted sequentially
+			// in a single blocking thread — preserving the FIFO dispatch order of ascending
+			// started_at while avoiding a swarm of short-lived threads on mass re-triggers.
+			// Queueing and execution proceed in the background under the dispatcher's
+			// concurrency permits and this pass no longer waits for them (idempotency is
 			// guaranteed by the recording-identity claim), so the following empty-dir and tmp
 			// cleanup may run in parallel with post-processing; empty-dir cleanup is protected by a
 			// minimum age (see segment_merge::startup_remove_empty_dirs)
-			for video_path in pp_pending {
-				let pp_state = Arc::clone(&app_state);
-				let pp_emitter = Arc::clone(&emitter);
-				let pp_pipeline = pipeline.clone();
-				drop(tokio::task::spawn_blocking(move || {
+			let pp_state = Arc::clone(&app_state);
+			let pp_emitter = Arc::clone(&emitter);
+			let pp_pipeline = pipeline.clone();
+			drop(tokio::task::spawn_blocking(move || {
+				for video_path in pp_pending {
 					// 触发前复核：扫描到触发之间可能已有其他入口完成了该录制，或路径已被移除
 					// Re-check before triggering: another entry may have finished this recording,
 					// or the path may have been removed, between scan and trigger
@@ -301,7 +329,7 @@ pub async fn maintain_output_dir(
 								path = video_path.display()
 							)
 						);
-						return;
+						continue;
 					}
 					crate::postprocess::service::run_postprocess_for_path(
 						&video_path,
@@ -310,8 +338,8 @@ pub async fn maintain_output_dir(
 						&pp_emitter,
 						&pp_state,
 					);
-				}));
-			}
+				}
+			}));
 		}
 	} // end else pp_pending non-empty
 

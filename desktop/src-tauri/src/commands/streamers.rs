@@ -60,14 +60,15 @@ pub async fn list_streamers(state: State<'_, DesktopState>) -> CmdResult<serde_j
 	Ok(serde_json::Value::Array(result))
 }
 
-/// 批量添加主播：逐个规范化用户名（去空白、转小写），已存在则跳过，否则经 API
-/// 校验后加入并触发轮询；每处理一个推送 `streamer-batch-progress` 进度事件，
-/// 最终返回 total/success/skipped/failed 统计。
+/// 批量添加主播（薄壳）：核心流程在 lib 层 `platform::monitor::add_streamers_flow`
+/// 共享实现，与 Server 行为完全一致（进度事件完整 payload、CGF 排班后台拉取、
+/// 完成后统一一次全量轮询、`verify_user_exists` 验证、输入去重）。
 ///
-/// Batch-add streamers: each username is normalized (trimmed, lowercased);
-/// already-tracked ones are skipped, others are verified via the API, added and
-/// followed by a poll. A `streamer-batch-progress` event is emitted per entry,
-/// and total/success/skipped/failed counts are returned.
+/// Batch-add streamers (thin shell): the core flow lives in the shared lib
+/// implementation `platform::monitor::add_streamers_flow` and behaves exactly as
+/// the server does (full progress payload, background CGF schedule fetch, one
+/// consolidated full poll after completion, `verify_user_exists` validation,
+/// input dedup).
 ///
 /// Params：
 /// - `usernames` (`Vec<String>`)：待添加的主播用户名列表 / Streamer usernames to add
@@ -77,99 +78,31 @@ pub async fn add_streamer(
 	usernames: Vec<String>,
 	state: State<'_, DesktopState>,
 ) -> CmdResult<serde_json::Value> {
-	let settings = state.app_state.get_settings();
-	let mut total = 0usize;
-	let mut success = 0usize;
-	let mut skipped = 0usize;
-	let mut failed = 0usize;
-
-	for raw in usernames {
-		let username = raw.trim().to_lowercase();
-		if username.is_empty() {
-			failed += 1;
-			continue;
-		}
-		total += 1;
-
-		// 已存在则跳过 / Skip if already tracked
-		if state
-			.app_state
-			.get_streamers()
-			.iter()
-			.any(|s| s.username == username)
-		{
-			skipped += 1;
-			state.emitter.emit(
-				"streamer-batch-progress",
-				&serde_json::json!({
-					"done": success + skipped + failed,
-					"username": username,
-				}),
-			);
-			continue;
-		}
-
-		let api_res = StripchatApi::new_api_only(
-			settings.api_proxy_url.as_deref(),
-			settings.cdn_proxy_url.as_deref(),
-			settings.sc_mirror_url.as_deref(),
-			Some(settings.sc_mirror_scheme.as_str()),
-			settings.ech_enabled,
-		);
-		match api_res {
-			Err(e) => {
-				failed += 1;
-				tracing::warn!("add_streamer: api init failed for {username}: {e}");
-			}
-			Ok(api) => {
-				match api.get_stream_info(&username, false, None, false).await {
-					Err(_) => {
-						failed += 1;
-					}
-					Ok(info) => {
-						let model_id = info.model_id;
-						match state.app_state.add_streamer(&username, model_id) {
-							Err(_) => {
-								failed += 1;
-							}
-							Ok(_) => {
-								success += 1;
-								state.emitter.emit(
-									"streamer-added",
-									&serde_json::json!({ "username": username }),
-								);
-								let monitor = Arc::clone(&state.monitor);
-								let emitter = Arc::clone(&state.emitter);
-								let u = username.clone();
-								tokio::spawn(async move {
-									monitor.poll_all_with_emitter(&emitter).await;
-									// 轮询完成后单独推一次该主播的状态（近似 poll_one 的效果）
-									// After polling, the streamer's status will be emitted by the monitor
-									let _ = u; // 抑制未使用警告 / suppress unused warning
-								});
-							}
-						}
-					}
-				}
-			}
-		}
-		state.emitter.emit(
-			"streamer-batch-progress",
-			&serde_json::json!({
-				"done": success + skipped + failed,
-				"username": username,
-			}),
-		);
-	}
-	Ok(
-		serde_json::json!({ "total": total, "success": success, "skipped": skipped, "failed": failed }),
+	let outcome = stripchat_recorder_lib::platform::monitor::add_streamers_flow(
+		&state.app_state,
+		&state.monitor,
+		&state.emitter,
+		usernames,
 	)
+	.await
+	.map_err(|e| e.to_string())?;
+	serde_json::to_value(outcome).map_err(|e| e.to_string())
 }
-
-/// 移除主播：正在录制时先停止录制，然后删除并推送 `streamer-removed` 事件。
+// 移除主播：正在录制时先停止录制，后台删除磁盘数据（分片目录、meta 子目录、
+/// 合并输出），然后删除配置并推送 `streamer-removed` 事件。
 ///
-/// Remove a streamer: an active recording is stopped first, then the streamer
-/// is deleted and `streamer-removed` is emitted.
+/// 磁盘删除与 Server 路由统一走 lib 层异步删除（rename-trash 模式，响应即时返回）。
+/// 此前 Desktop 端不删除任何文件，导致主播数据永久残留——本实现补齐该行为差异。
+///
+/// Remove a streamer: an active recording is stopped first, the on-disk data
+/// (segment directory, meta subdirectory, merged outputs) is deleted in the
+/// background, then the streamer is removed from the config and `streamer-removed`
+/// is emitted.
+///
+/// Disk deletion shares the lib's async deletion with the server route (rename-trash
+/// mode; the response returns immediately). Previously the desktop side deleted no
+/// files at all, leaving streamer data orphaned forever — this implementation closes
+/// that behavioral gap.
 ///
 /// Params：
 /// - `username` (`String`)：主播用户名 / Streamer username
@@ -186,6 +119,46 @@ pub async fn remove_streamer(
 			.await
 			.map_err(map_err)?;
 	}
+
+	// 计算删除目标并后台执行（与 server 路由相同的覆盖范围与语义）
+	// Compute deletion targets and execute in the background (same coverage and
+	// semantics as the server route)
+	let settings = state.app_state.get_settings();
+	let pipeline = state.app_state.get_pipeline();
+	let merge_node = pipeline.nodes.iter().find(|n| {
+		(n.module_id == stripchat_recorder_lib::postprocess::pipeline::SEGMENT_MERGE_MODULE_ID)
+			&& n.enabled
+	});
+	let merge_output_dir = merge_node.and_then(|node| {
+		node.params
+			.get("output_dir")
+			.and_then(|v| v.as_str())
+			.map(|s| s.trim())
+			.filter(|s| !s.is_empty())
+			.map(std::path::PathBuf::from)
+	});
+	let split_by_streamer = merge_node
+		.and_then(|node| node.params.get("split_by_streamer"))
+		.and_then(|v| v.as_bool())
+		.unwrap_or(false);
+	let merge_format = merge_node
+		.and_then(|node| node.params.get("format"))
+		.and_then(|v| v.as_str())
+		.unwrap_or("mkv");
+
+	let targets = stripchat_recorder_lib::recording::streamer_data::collect_streamer_data_targets(
+		std::path::Path::new(&settings.output_dir),
+		&stripchat_recorder_lib::recording::meta::meta_dir(),
+		merge_output_dir.as_deref(),
+		split_by_streamer,
+		merge_format,
+		&username,
+	);
+	stripchat_recorder_lib::recording::streamer_data::spawn_streamer_data_deletion(
+		targets,
+		username.clone(),
+	);
+
 	state
 		.app_state
 		.remove_streamer(&username)

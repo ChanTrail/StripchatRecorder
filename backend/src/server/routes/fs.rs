@@ -14,19 +14,9 @@ pub async fn get_disk_space_handler(
 		let settings = state.get_settings();
 		let fragment_dir = settings.output_dir.clone();
 
-		// 查找流水线中已启用的 segment_merge 节点的 output_dir 参数
-		// Find the output_dir param of any enabled segment_merge node in the pipeline
-		let merge_dir: Option<String> = state
-			.get_pipeline()
-			.nodes
-			.iter()
-			.find(|n| {
-				(n.module_id == crate::postprocess::pipeline::SEGMENT_MERGE_MODULE_ID) && n.enabled
-			})
-			.and_then(|n| n.params.get("output_dir"))
-			.and_then(|v| v.as_str())
-			.filter(|s| !s.trim().is_empty())
-			.map(|s| s.trim().to_string());
+		// 已启用 segment_merge 节点的自定义输出目录（解析逻辑在 PipelineConfig 统一实现）
+		// Custom output dir of the enabled segment_merge node (resolution unified on PipelineConfig)
+		let merge_dir: Option<String> = state.get_pipeline().enabled_segment_merge_output_dir();
 
 		crate::system::disk::get_disk_space_entries(&fragment_dir, merge_dir.as_deref())
 	})

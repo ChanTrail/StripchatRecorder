@@ -11,9 +11,10 @@
 //!    settings.json
 //! 3. `AppState::new`：创建配置/meta/输出目录、首次运行写入 settings.json、初始化并发上限
 //! 4. 构造 RecorderManager、Emitter、StatusMonitor（Desktop 随即注册托管状态）
-//! 5. [`run_all`]：清空 tmp → meta 迁移 → ffmpeg 检查（缺失时后台自动下载到 lib）→
+//! 5. [`run_all`]：清空 tmp（rename-trash，毫秒级）→ ffmpeg 检查（缺失时后台自动下载到 lib）→
 //!    自定义语言文件校验 → 文件系统监控
-//! 6. `scheduler::start_all`：启动全部后台定时任务（两端完全相同）
+//! 6. `scheduler::start_all`：启动全部后台定时任务（两端完全相同）；
+//!    meta 一次性迁移由输出目录维护任务链在最前端执行，不阻塞启动关键路径
 //! 7. Server 开始监听 HTTP / Desktop 显示主窗口
 //!
 //! This module collects all **one-shot** checks, repairs, and warm-up tasks that must run at
@@ -28,10 +29,12 @@
 //! 3. `AppState::new`: create config/meta/output dirs, write settings.json on first run,
 //!    initialize concurrency limits
 //! 4. construct RecorderManager, Emitter, StatusMonitor (Desktop then registers managed state)
-//! 5. [`run_all`]: clear tmp → meta migrations → ffmpeg check (auto-downloads into
-//!    tools in the background when missing) → custom locale file validation →
+//! 5. [`run_all`]: clear tmp (rename-trash, millisecond-scale) → ffmpeg check (auto-downloads
+//!    into tools in the background when missing) → custom locale file validation →
 //!    file system watchers
-//! 6. `scheduler::start_all`: start every background scheduled task (identical on both ends)
+//! 6. `scheduler::start_all`: start every background scheduled task (identical on both ends);
+//!    the one-shot meta migrations run at the front of the output-dir maintenance task chain,
+//!    off the startup critical path
 //! 7. Server starts listening on HTTP / Desktop shows the main window
 
 use crate::config::app_state::AppState;
@@ -136,36 +139,6 @@ pub fn start_fs_watchers(app_state: Arc<AppState>, emitter: Arc<dyn Emitter>) {
 	crate::watcher::fs_watch::start_locale_dir_watcher(emitter);
 }
 
-/// 一次性迁移旧版扁平 meta 文件（升级前生成、直接平铺于 meta 根目录下）到按主播
-/// 分子目录的新结构。迁移了文件时写入 Info 通知。
-///
-/// One-shot migration of legacy flat meta files into the new per-streamer subdirectory layout.
-/// Pushes an Info notification if any files were migrated.
-pub fn migrate_flat_meta_files(app_state: &Arc<AppState>, emitter: &Arc<dyn Emitter>) {
-	let count = crate::recording::meta::migrate_flat_meta_files();
-	if count > 0 {
-		use std::collections::HashMap;
-		let mut args = HashMap::new();
-		args.insert("count".to_string(), serde_json::json!(count));
-		app_state.notification_store.emit_i18n(
-			emitter.as_ref(),
-			crate::core::notifications::NotificationLevel::Info,
-			"startup",
-			format!(
-				"Migrated {} legacy meta file(s) to per-streamer subdirectory layout.",
-				count
-			),
-			"notifications.backend.metaMigrated",
-			Some(args),
-		);
-	}
-	// 修正旧 stem 规则截断文件名的 meta（含 '.' 用户名，B16），只记日志不发通知；
-	// 必须在首次扫描前执行
-	// Fix meta files whose names were truncated by the old stem rule (usernames with '.',
-	// B16); logs only, no notification; must run before the first scan
-	crate::recording::meta::migrate_truncated_stem_meta_files();
-}
-
 /// 应用 Docker 环境变量 `LANGUAGE` / `PORT` 对 settings.json 的覆盖（仅 Server，且只在
 /// Docker 容器内生效）。在 [`init_logging_and_locale`] 之后、`AppState::new` 之前调用：
 /// 日志已就绪，语言列表可用于校验；`AppState::new` 读到的就是覆盖后的设置。
@@ -231,15 +204,20 @@ pub fn apply_docker_env_overrides() {
 ///
 /// 执行顺序及原因：
 /// 1. 清空 tmp：上一个进程的后处理都已结束，tmp 里全是残留；必须在任何可能运行模块的
-///    组件（状态监控、维护调度）启动之前执行
-/// 2. meta 迁移（扁平 meta → 按主播子目录；修正截断文件名）：必须在首次扫描之前
-/// 3. ffmpeg 检查：在后台任务中检测，缺失时自动下载到 tools 目录（不支持的平台才通知）
-/// 4. 自定义语言文件校验：在后台线程执行，有问题时推送 `locale-warnings`
-/// 5. 文件系统监控：只在文件变化时推送事件
+///    组件（状态监控、维护调度）启动之前执行。实现为 rename-trash：原子重命名 + 重建
+///    空目录后即返回（毫秒级），递归删除在后台线程进行，**不会阻塞启动关键路径**
+/// 2. ffmpeg 检查：在后台任务中检测，缺失时自动下载到 tools 目录（不支持的平台才通知）
+/// 3. 自定义语言文件校验：在后台线程执行，有问题时推送 `locale-warnings`
+/// 4. 文件系统监控：只在文件变化时推送事件
 ///
-/// 注意：输出目录维护（重建 meta、触发遗漏后处理、清理空目录、tmp 定时清理）不在此处执行，
-/// 而是交给 `scheduler::start_output_dir_maintenance`——它启动即执行第一遍，
-/// 之后每 5 分钟重复，启动检查和周期性维护共用完全相同的逻辑。
+/// 注意：
+/// - meta 一次性迁移（扁平 meta → 按主播子目录；修正截断文件名）不在此处同步执行——
+///   大库存量下需读取全部 meta，会推迟 HTTP 监听/主窗口显示。它已移到
+///   `scheduler::start_output_dir_maintenance` 后台任务链的最前端，"迁移 → 首次扫描"
+///   的顺序由同一任务链保证
+/// - 输出目录维护（重建 meta、触发遗漏后处理、清理空目录、tmp 定时清理）也不在此处执行，
+///   而是交给 `scheduler::start_output_dir_maintenance`——它启动即执行第一遍，
+///   之后每 5 分钟重复，启动检查和周期性维护共用完全相同的逻辑
 ///
 /// Run all one-shot startup tasks; both Server and Desktop call this (after
 /// [`init_logging_and_locale`] and `AppState::new`, before `scheduler::start_all`).
@@ -247,22 +225,27 @@ pub fn apply_docker_env_overrides() {
 /// Order and rationale:
 /// 1. clear tmp: all post-processing of the previous process has ended, so everything in tmp
 ///    is a leftover; must run before any component that may run modules (status monitor,
-///    maintenance scheduler) starts
-/// 2. meta migrations (flat meta → per-streamer subdirs; truncated file names): must precede
-///    the first scan
-/// 3. ffmpeg check: detects in a background task and auto-downloads into tools when
+///    maintenance scheduler) starts. Implemented as rename-trash: an atomic rename plus
+///    recreating the empty directory returns within milliseconds, the recursive deletion
+///    runs on a background thread and does NOT block the startup critical path
+/// 2. ffmpeg check: detects in a background task and auto-downloads into tools when
 ///    missing (only unsupported platforms get a notification)
-/// 4. custom locale file validation: runs on a blocking thread, pushes `locale-warnings` on issues
-/// 5. file system watchers: only push events when files change
+/// 3. custom locale file validation: runs on a blocking thread, pushes `locale-warnings` on issues
+/// 4. file system watchers: only push events when files change
 ///
-/// Note: output-directory maintenance (rebuilding meta, triggering missed post-processing,
-/// removing empty dirs, the scheduled tmp cleanup) is intentionally NOT run here. It's handled
-/// by `scheduler::start_output_dir_maintenance`, which runs its first pass right
-/// at launch and then every 5 minutes, so the startup pass and periodic
-/// maintenance share identical logic.
+/// Notes:
+/// - the one-shot meta migrations (flat meta → per-streamer subdirs; truncated file names)
+///   no longer run synchronously here — reading every meta with a large library would delay
+///   the HTTP listener / main window. They have moved to the front of the
+///   `scheduler::start_output_dir_maintenance` background task chain, where the
+///   "migrate → first scan" ordering is guaranteed within the chain
+/// - output-directory maintenance (rebuilding meta, triggering missed post-processing,
+///   removing empty dirs, the scheduled tmp cleanup) is intentionally NOT run here. It's
+///   handled by `scheduler::start_output_dir_maintenance`, which runs its first pass right
+///   at launch and then every 5 minutes, so the startup pass and periodic
+///   maintenance share identical logic.
 pub fn run_all(app_state: Arc<AppState>, emitter: Arc<dyn Emitter>) {
 	crate::recording::meta::cleanup_tmp_on_startup();
-	migrate_flat_meta_files(&app_state, &emitter);
 	check_ffmpeg(&app_state, &emitter);
 	check_locale_files(Arc::clone(&emitter));
 	start_fs_watchers(app_state, emitter);

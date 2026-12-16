@@ -237,6 +237,7 @@ jobs:
             modules/notify_telegram -> ../../build_tmp/modules/notify_telegram/target
             modules/pp_utils -> ../../build_tmp/modules/pp_utils/target
             modules/segment_merge -> ../../build_tmp/modules/segment_merge/target
+            updater -> ../build_tmp/updater/target
           key: modules-ci-${{ matrix.os }}
 
       # ── Windows ARM64 BoringSSL 回避 / Windows ARM64 BoringSSL workaround ──
@@ -254,10 +255,15 @@ jobs:
           $toolchain = ($env:GITHUB_WORKSPACE -replace '\\', '/') + '/cmake/boringssl-win-arm64.cmake'
           "CMAKE_TOOLCHAIN_FILE=$toolchain" >> $env:GITHUB_ENV
 
+      # updater（根目录独立 crate，非模块）一并在此检查——同为零 btls 依赖的
+      # 小型 crate，平台相关代码（windows-sys/libc）正需要多平台矩阵覆盖。
+      # The updater (a standalone crate at the repo root, not a module) is
+      # checked here as well — it is likewise free of btls dependencies, and
+      # its platform-specific code (windows-sys/libc) benefits from the matrix.
       - name: Check all modules
         shell: bash
         run: |
-          for module_dir in modules/cleanup modules/contact_sheet modules/filter_short modules/notify_discord modules/notify_telegram modules/pp_utils modules/segment_merge; do
+          for module_dir in modules/cleanup modules/contact_sheet modules/filter_short modules/notify_discord modules/notify_telegram modules/pp_utils modules/segment_merge updater; do
             if [ -f "$module_dir/Cargo.toml" ]; then
               echo "=== Checking $module_dir ==="
               cargo check --manifest-path "$module_dir/Cargo.toml"

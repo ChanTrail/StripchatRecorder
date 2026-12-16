@@ -28,6 +28,15 @@ pub struct DesktopState {
 	/// 最近一次 check_for_updates_cmd 检查到的可用更新（用于后续安装）。
 	/// The latest available update found by check_for_updates_cmd (used for installation).
 	pub pending_update: RwLock<Option<tauri_plugin_updater::Update>>,
+	/// 便携版（Windows）更新流程缓存的便携包下载 URL：
+	/// check 命中新版本时写入（可能为 None——Release 缺本平台便携包），
+	/// apply 时取出；与 `pending_update` 互斥，两条更新路径按编译期形态二选一。
+	/// Portable (Windows) update flow's cached portable-zip download URL:
+	/// written when check hits a newer version (possibly None — the release
+	/// lacks a portable asset for this platform) and consumed by apply.
+	/// Mutually exclusive with `pending_update` — the compile-time
+	/// distribution shape selects exactly one of the two update paths.
+	pub pending_portable_update: RwLock<Option<Option<String>>>,
 	/// 转发会话管理器：桌面端"系统播放器打开转发流"的 worker 宿主——
 	/// 本地 /stream 监听按需拉起 worker（与 Server 侧同一份实现）。
 	/// Relay session manager: hosts the workers behind the desktop "open

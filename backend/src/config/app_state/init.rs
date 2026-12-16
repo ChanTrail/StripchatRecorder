@@ -268,7 +268,8 @@ impl AppState {
 		let state = Arc::new(Self {
 			data: RwLock::new(data),
 			config_dir,
-			pp_queue: crate::postprocess::queue::PpQueue::new(),
+			pp_queue: std::sync::Arc::new(crate::postprocess::queue::PpQueue::new()),
+			recordings_meta_cache: crate::recording::list_cache::MetaDerivedCache::new(),
 			install_tasks: parking_lot::RwLock::new(std::collections::HashMap::new()),
 			poll_interval_notify_tx: RwLock::new(None),
 			mouflon_sync_notify_tx: RwLock::new(None),

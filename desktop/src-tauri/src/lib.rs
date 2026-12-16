@@ -28,6 +28,29 @@ use tauri::Manager;
 /// Tauri application run entry point, called from `main.rs`.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+	// 便携版更新重启时的延迟启动：独立 updater 在旧进程完全退出后才替换文件
+	// 并拉起新进程（不存在单实例竞态），此处的短暂等待是给旧进程遗留的
+	// TIME_WAIT 连接与系统句柄一点彻底释放的时间。updater 通过
+	// STRIPCHAT_RESTART_DELAY_MS 传入时长。与 Server（backend/src/lib.rs）同款处理。
+	// Delayed start when relaunched by the portable update flow: the standalone
+	// updater replaces files only after the old process has fully exited (no
+	// single-instance race at all); this short pause merely gives lingering
+	// TIME_WAIT connections and OS handles time to fully release. The updater
+	// passes the duration via STRIPCHAT_RESTART_DELAY_MS. Same handling as the
+	// Server (backend/src/lib.rs).
+	if let Ok(ms_str) = std::env::var("STRIPCHAT_RESTART_DELAY_MS")
+		&& let Ok(ms) = ms_str.parse::<u64>()
+	{
+		std::thread::sleep(std::time::Duration::from_millis(ms));
+	}
+
+	// 更新重启后的收尾：清理 updater 留下的 workspace（含 updater 二进制自身）。
+	// 与 Server 一致，由 lib 统一实现（内部有路径安全约束）。
+	// Post-update-restart follow-up: clean the workspace the updater left behind
+	// (including the updater binary itself). Shared with the Server via the lib
+	// (path safety constraints enforced inside).
+	stripchat_recorder_lib::update::cleanup_update_workspace();
+
 	// 创建专用 Tokio runtime，供 setup 和所有后台任务使用。
 	// Tauri 的 setup() 回调不在 Tokio 上下文里，必须在这里建立 runtime。
 	//
@@ -203,6 +226,7 @@ async fn setup_app(app_handle: tauri::AppHandle) {
 		monitor: Arc::clone(&monitor),
 		emitter: Arc::clone(&emitter),
 		pending_update: parking_lot::RwLock::new(None),
+		pending_portable_update: parking_lot::RwLock::new(None),
 		relay_manager: stripchat_recorder_lib::relay::state::RelayManager::new(),
 		relay_port: tokio::sync::OnceCell::new(),
 	});

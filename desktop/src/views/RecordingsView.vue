@@ -19,6 +19,7 @@ import { call, on } from "@/lib/api";
 import { useNotify } from "../composables/useNotify";
 import { usePostprocessStore, countPipelineTotal } from "@/stores/postprocess";
 import { useRecordings } from "@/composables/useRecordings";
+import type { RecordingFile } from "@/types/recordings";
 import { usePostprocess, ppProgressFromMeta } from "@/composables/usePostprocess";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -98,6 +99,10 @@ const {
 	toggleSort,
 	sortIcon,
 	toggleGroup,
+	visibleGroupFiles,
+	hiddenGroupCount,
+	showMoreRows,
+	showAllRows,
 	getFileChecked,
 	setFileChecked,
 	getGroupChecked,
@@ -287,13 +292,13 @@ async function postProcessSelected() {
 		(p) =>
 			ppStatus.value[p] !== "running" &&
 			ppStatus.value[p] !== "waiting" &&
-			!files.value.find((f) => f.path === p)?.is_recording,
+			!fileByPath.value.get(p)?.is_recording,
 	);
 	if (paths.length === 0) return;
 	selected.value.clear();
 	paths.sort((a, b) => {
-		const fa = files.value.find((f) => f.path === a);
-		const fb = files.value.find((f) => f.path === b);
+		const fa = fileByPath.value.get(a);
+		const fb = fileByPath.value.get(b);
 		return new Date(fa?.started_at ?? 0).getTime() - new Date(fb?.started_at ?? 0).getTime();
 	});
 	for (const path of paths) {
@@ -303,13 +308,29 @@ async function postProcessSelected() {
 	}
 }
 
+/**
+ * 路径到文件条目的索引（O(n) 构建一次，供各处 O(1) 查询）。
+ * 大库存量下对选中集逐条 files.find 是 O(selected x files)——3072 全选时
+ * 约 940 万次带响应式代理的迭代，单次点击 ~520ms 同步长任务，页面直接卡死。
+ *
+ * Index from path to file entry (built once in O(n), for O(1) lookups everywhere).
+ * Per-item files.find over the selection is O(selected x files) at library
+ * scale — ~9.4 M proxy-wrapped iterations on a 3072 select-all, a ~520 ms
+ * synchronous long task per click that freezes the page.
+ */
+const fileByPath = computed(() => {
+	const m = new Map<string, RecordingFile>();
+	for (const f of files.value) m.set(f.path, f);
+	return m;
+});
+
 const ppSelectableCount = computed(
 	() =>
 		[...selected.value].filter(
 			(p) =>
 				ppStatus.value[p] !== "running" &&
 				ppStatus.value[p] !== "waiting" &&
-				!files.value.find((f) => f.path === p)?.is_recording,
+				!fileByPath.value.get(p)?.is_recording,
 		).length,
 );
 
@@ -389,7 +410,7 @@ onMounted(async () => {
 				segments_downloaded?: number;
 				segments_failed?: number;
 			};
-			const f = files.value.find((r) => r.path === p.path);
+			const f = fileByPath.value.get(p.path);
 			if (f) {
 				if (p.speed_bps != null && f.is_recording) {
 					recordingSpeed.value = { ...recordingSpeed.value, [p.path]: p.speed_bps };
@@ -762,7 +783,7 @@ onUnmounted(() => headerRo?.disconnect());
 
 						<template v-if="!collapsedGroups.has(group.username)">
 							<RecordingRow
-								v-for="f in group.files"
+								v-for="f in visibleGroupFiles(group)"
 								:key="f.path"
 								:file="f"
 								:checked="getFileChecked(f.path)"
@@ -779,6 +800,31 @@ onUnmounted(() => headerRo?.disconnect());
 								@run-postprocess="runPostprocess(f.path)"
 								@delete="deleteFile(f)"
 							/>
+							<!-- 渐进披露：未渲染行的按需追加入口（大行数分组展开时
+							     首屏只渲染前 50 行，避免 DOM 规模爆炸导致整页卡死）
+							     Progressive disclosure: entry point for appending
+							     not-yet-rendered rows on demand (a large expanded group
+							     initially renders only the first 50 rows, avoiding the
+							     DOM scale explosion that freezes the whole page) -->
+							<TableRow
+								v-if="hiddenGroupCount(group) > 0"
+								class="cursor-pointer hover:bg-muted/50"
+								@click="showMoreRows(group.username)"
+							>
+								<TableCell colspan="11" class="text-center text-sm text-muted-foreground py-3">
+									{{
+										t("recordings.group.showMore", {
+											count: hiddenGroupCount(group),
+										})
+									}}
+									<button
+										class="ml-3 underline hover:text-foreground"
+										@click.stop="showAllRows(group.username, group.files.length)"
+									>
+										{{ t("recordings.group.showAll") }}
+									</button>
+								</TableCell>
+							</TableRow>
 						</template>
 					</template>
 				</TableBody>
@@ -833,7 +879,7 @@ onUnmounted(() => headerRo?.disconnect());
 
 					<template v-if="!collapsedGroups.has(group.username)">
 						<div
-							v-for="f in group.files"
+							v-for="f in visibleGroupFiles(group)"
 							:key="f.path"
 							class="rounded-lg border bg-card px-4 py-3 flex flex-col gap-2"
 						>
@@ -966,6 +1012,26 @@ onUnmounted(() => headerRo?.disconnect());
 								</Button>
 							</div>
 						</div>
+						<!-- 渐进披露入口（同桌面表格：大行数分组展开时首屏只渲染
+						     前 50 行，其余按需追加，避免 DOM 规模爆炸卡死整页）
+						     Progressive-disclosure entry (same as the desktop table:
+						     a large expanded group renders only the first 50 rows up front;
+						     the rest append on demand, avoiding the DOM explosion that
+						     freezes the whole page) -->
+						<button
+							v-if="hiddenGroupCount(group) > 0"
+							type="button"
+							class="rounded-lg border border-dashed px-4 py-3 text-sm text-muted-foreground text-center hover:bg-muted/50"
+							@click="showMoreRows(group.username)"
+						>
+							{{ t("recordings.group.showMore", { count: hiddenGroupCount(group) }) }}
+							<span
+								class="ml-2 underline"
+								@click.stop="showAllRows(group.username, group.files.length)"
+							>
+								{{ t("recordings.group.showAll") }}
+							</span>
+						</button>
 					</template>
 				</template>
 			</div>

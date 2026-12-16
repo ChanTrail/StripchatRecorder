@@ -40,14 +40,12 @@
 //! copy — the update keeps the user's chosen platform track/variant recorded
 //! in the marker; every missing case defers the version choice to the user.
 
-use super::net::{download_proxy, http_client};
+use super::net::download_proxy;
 use super::pipeline::install;
-use super::release::{
-	FFmpegDownloadChoice, build_platform, parse_sha256_file, read_marker, resolve_asset,
-};
+use super::release::{FFmpegDownloadChoice, build_platform, read_marker, resolve_asset};
 use super::{
 	AUTO_UPDATE_FIRST_DELAY, AUTO_UPDATE_INTERVAL, DOWNLOAD_DIR_NAME, IDLE_POLL_INTERVAL,
-	RELEASE_BASE, SMALL_TIMEOUT_SECS, STAGING_DIR_NAME,
+	RELEASE_BASE, STAGING_DIR_NAME,
 };
 use crate::config::app_state::AppState;
 use crate::core::emitter::{Emitter, EmitterExt};
@@ -393,24 +391,23 @@ async fn check_and_update(app_state: &Arc<AppState>, emitter: &Arc<dyn Emitter>)
 	);
 	let proxy = download_proxy(&settings);
 
-	let remote_sha = async {
-		let client = http_client(proxy.as_deref(), SMALL_TIMEOUT_SECS)?;
-		let resp = client
-			.get(&checksum_url)
-			.send()
-			.await
-			.map_err(|e| AppError::Other(e.to_string()))?;
-		if !resp.status().is_success() {
-			return Err(AppError::Other(format!("HTTP {}", resp.status())));
-		}
-		let text = resp
-			.text()
-			.await
-			.map_err(|e| AppError::Other(e.to_string()))?;
-		parse_sha256_file(&text)
-			.ok_or_else(|| AppError::Other("invalid checksum content".to_string()))
-	}
-	.await;
+	// 与 install 同一 dl 栈——FFmpeg 链全端再无第二个 HTTP 客户端 /
+	// Same dl stack as install — no second HTTP client anywhere in the
+	// FFmpeg chain
+	let remote_sha = {
+		let proxy_owned = proxy.clone();
+		let url = checksum_url.clone();
+		tokio::task::spawn_blocking(move || {
+			stripchat_dl::download_text(&url, proxy_owned.as_deref())
+		})
+		.await
+		.map_err(|e| AppError::Other(e.to_string()))
+		.and_then(|r| r.map_err(AppError::Other))
+		.and_then(|text| {
+			stripchat_dl::parse_sha256_file(&text)
+				.ok_or_else(|| AppError::Other(crate::tl!("ffmpeg.checksumInvalid")))
+		})
+	};
 
 	let remote_sha = match remote_sha {
 		Ok(h) => h,

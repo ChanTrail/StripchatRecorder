@@ -68,6 +68,8 @@ pub struct ServerState {
 	pub relay_manager: Arc<RelayManager>,
 	/// Session token 存储（登录认证）/ Session token store (login auth)
 	pub token_store: TokenStore,
+	/// 录制列表响应的 TTL 字节缓存（单飞）/ TTL bytes cache for the recordings list response (single-flight)
+	pub recordings_response_cache: Arc<crate::core::response_cache::SerializedResponseCache>,
 }
 
 /// 构建 Axum 路由器，注册所有 API 路由和静态资源回退处理器。
@@ -245,6 +247,16 @@ pub async fn run_server(port: u16) {
 		broadcast_tx: tx,
 		relay_manager: RelayManager::new(),
 		token_store: TokenStore::new(password_configured),
+		// 2s TTL：churn 期间把"全量装配+序列化数 MB JSON"封顶为每 2 秒一次；
+		// 列表新鲜度由专属事件流驱动，UI 必在一个 TTL 内收敛（见类型文档）。
+		// 2 s TTL: caps "full assemble + serialize multi-MB JSON" to once per 2 s
+		// during churn; list freshness is driven by dedicated event streams and the
+		// UI always converges within one TTL (see the type docs).
+		recordings_response_cache: Arc::new(
+			crate::core::response_cache::SerializedResponseCache::new(
+				std::time::Duration::from_secs(2),
+			),
+		),
 	};
 
 	let app = build_router(server_state);

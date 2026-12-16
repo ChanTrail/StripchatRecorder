@@ -12,11 +12,13 @@
 //! - `monitor::cgf`：CamGirlFinder 排期获取与自适应轮询间隔 / CGF schedule + adaptive interval
 //! - `monitor::polling`：监控主循环与单主播轮询 / monitor loop and per-streamer polling
 
+mod add_streamers;
 mod cgf;
 mod polling;
 
 // 保持 `platform::monitor::cgf_fetch_schedule` / `schedule_poll_interval` 路径不变
 // Keep the `platform::monitor::cgf_fetch_schedule` / `schedule_poll_interval` paths unchanged
+pub use add_streamers::{AddStreamersOutcome, add_streamers_flow};
 pub use cgf::{cgf_fetch_schedule, schedule_poll_interval};
 
 use crate::config::app_state::{AppState, Settings};

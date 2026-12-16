@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 录制文件元数据（序列化后返回给前端）/ Recording file metadata (serialized and returned to the frontend)
-#[derive(serde::Serialize)]
+///
+/// `Clone` 派生供 `MetaDerivedCache` 复用缓存条目 / The `Clone` derive lets the
+/// `MetaDerivedCache` reuse cached entries
+#[derive(serde::Serialize, Clone)]
 pub struct RecordingFile {
 	pub name: String,
 	pub path: String,
@@ -63,7 +66,7 @@ pub struct RecordingFile {
 pub fn list_recordings_inner(
 	state: &Arc<AppState>,
 	recorder: &Arc<RecorderManager>,
-) -> std::io::Result<Vec<RecordingFile>> {
+) -> std::io::Result<Vec<Arc<RecordingFile>>> {
 	let sessions = recorder.get_active_sessions();
 	let live_segment_stats = recorder.segment_stats.read().clone();
 
@@ -76,7 +79,7 @@ pub fn list_recordings_inner(
 		.filter_map(|(sd, _)| crate::recording::meta::recording_stem(sd).map(|s| s.to_string()))
 		.collect();
 
-	let mut files: Vec<RecordingFile> = Vec::new();
+	let mut files: Vec<Arc<RecordingFile>> = Vec::new();
 
 	// 1. 活跃录制中的 session_dir（实时进度）
 	// 1. Currently active recording session_dirs (real-time progress)
@@ -102,7 +105,7 @@ pub fn list_recordings_inner(
 			.copied()
 			.unwrap_or((0, 0));
 
-		files.push(RecordingFile {
+		files.push(Arc::new(RecordingFile {
 			name: stem.to_string(),
 			path: session_dir_str,
 			size_bytes,
@@ -118,131 +121,184 @@ pub fn list_recordings_inner(
 			segments_failed: Some(seg_fail),
 			username: username.to_string(),
 			module_outputs: std::collections::HashMap::new(),
-		});
+		}));
 	}
 
-	// 2. 扫描 meta/ 目录（含所有主播子目录），获取所有已完成/后处理中的录制
-	// 2. Scan meta/ directory (including all per-streamer subdirectories) to get all
-	//    completed/post-processed recordings
-	for meta_path in crate::recording::meta::list_all_meta_paths() {
-		let content = match std::fs::read_to_string(&meta_path) {
-			Ok(c) => c,
-			Err(_) => continue,
-		};
-		let meta: crate::recording::meta::VideoMeta = match serde_json::from_str(&content) {
-			Ok(m) => m,
-			Err(_) => continue,
-		};
-
-		// 跳过正在录制的（由活跃会话处理）/ Skip actively recording (handled by active sessions)
-		if meta.status == "recording" {
-			continue;
-		}
-
-		// video_path 是对应的视频文件或 session_dir 路径
-		let vp_str = match meta.video_path.as_deref() {
-			Some(p) => p.to_string(),
-			None => continue,
-		};
-		let video_path = std::path::PathBuf::from(&vp_str);
-		// 与 meta 路径规则一致的 stem：目录为完整目录名，视频文件去掉扩展名
-		// Stem consistent with the meta path rule: full name for directories, extension stripped for files
-		let stem = crate::recording::meta::recording_stem(&video_path).unwrap_or("");
-
-		// 跳过活跃录制中的 stem（避免重复）/ Skip stems currently being recorded
-		if active_stems.contains(stem) {
-			continue;
-		}
-
-		// 从 pp_queue 获取更精确的运行时状态（若有）
-		// Use runtime status from pp_queue if available (more accurate)
-		let runtime_status = state.pp_queue.get_status(&vp_str);
-
-		let is_dir = video_path.is_dir();
-		let size_bytes = if is_dir {
-			crate::recording::ffmpeg_util::dir_size_bytes(&video_path).unwrap_or(meta.size_bytes)
-		} else if video_path.exists() {
-			fs::metadata(&video_path)
-				.map(|m| m.len())
-				.unwrap_or(meta.size_bytes)
-		} else {
-			meta.size_bytes
-		};
-
-		let username = video_path
-			.parent()
-			.and_then(|p| p.file_name())
-			.and_then(|n| n.to_str())
-			.unwrap_or("unknown")
-			.to_string();
-
-		let name = if is_dir {
-			stem.to_string()
-		} else {
-			video_path
-				.file_name()
-				.and_then(|n| n.to_str())
-				.unwrap_or(stem)
-				.to_string()
-		};
-
-		// 若 meta 中 size_bytes 与实际不符，顺手更新。
-		// 循环开头读到的 meta 只是旧快照：后处理线程可能已在其后写入 pp_execution/pp_progress，
-		// 若用旧快照回写会覆盖这些字段（丢失更新）。因此回写前先按录制身份占位（与维护扫描
-		// 的 A3 方案一致）：已被后处理 claim、已有扫描占位或正在删除时占位失败，本次跳过回写
-		// （下次列表刷新再更新）；占位持有到写回结束，期间新的 claim 会等待，删除也会等它
-		// 释放后才删文件与 meta，因此不会在删除后写回一份幽灵 meta。拿到占位后复查视频仍
-		// 存在，再重新读取最新 meta，只修改 size_bytes 后写回。
-		//
-		// Update size_bytes in meta if stale.
-		// The meta read at the top of the loop is only a stale snapshot: the post-processing
-		// thread may have written pp_execution/pp_progress since, and writing the snapshot back
-		// would overwrite them (lost update). So reserve the recording identity before writing
-		// back (same as the maintenance scan's A3 approach): the reservation fails while a
-		// post-processing claim, a scan reservation or a removal is in progress, and the
-		// write-back is skipped this time (the next list refresh updates it). The reservation is
-		// held until the write-back finishes; new claims wait meanwhile and a deletion waits for
-		// it to be released before removing the files and meta, so no ghost meta is written back
-		// after a deletion. After reserving, re-check that the video still exists, then re-read
-		// the latest meta and only change size_bytes.
-		if !is_dir
-			&& video_path.exists()
-			&& size_bytes != meta.size_bytes
-			&& size_bytes > 0
-			&& let Some(_reservation) = state
-				.pp_queue
-				.try_reserve(&crate::postprocess::queue::recording_key(&video_path))
-			&& video_path.exists()
-			&& let Some(mut fresh) = crate::recording::meta::read_meta(&video_path)
-		{
-			fresh.size_bytes = size_bytes;
-			crate::recording::meta::write_meta(&video_path, &fresh);
-		}
-
-		let module_outputs =
-			crate::recording::meta::extract_verified_module_outputs(meta.pp_execution.as_deref());
-
-		files.push(RecordingFile {
-			name,
-			path: vp_str,
-			size_bytes,
-			started_at: meta.started_at,
-			is_recording: false,
-			record_duration_secs: None,
-			video_duration_secs: meta.video_duration_secs,
-			video_resolution: meta.video_resolution,
-			status: Some(runtime_status.unwrap_or(meta.status)),
-			pp_execution: meta.pp_execution,
-			pp_progress: meta.pp_progress,
-			segments_downloaded: meta.segments_downloaded,
-			segments_failed: meta.segments_failed,
-			username,
-			module_outputs,
+	// 2. meta/ 目录派生的录制条目（经 per-meta 缓存，大库存量下避免每次全量读取解析）。
+	//    派生（读 meta + 视频文件系统检查）仅对新增/内容变化的 meta 执行；
+	//    动态叠加（活跃 stem 过滤、recording 状态过滤、pp_queue 运行时状态）在装配时应用。
+	// 2. Recording entries derived from the meta/ directory (via the per-meta cache;
+	//    avoids re-reading everything per request at large-library scale).
+	//    Derivation (meta read + video filesystem checks) only runs for new or
+	//    content-changed metas; dynamic overlays (active-stem filtering, recording-status
+	//    filtering, pp_queue runtime status) are applied at assembly time.
+	let meta_root = crate::recording::meta::meta_dir();
+	let cached_entries = state
+		.recordings_meta_cache
+		.entries(&meta_root, |meta_path| {
+			derive_recording_entry_from_meta(meta_path, state).map(Arc::new)
 		});
+
+	for mut entry in cached_entries {
+		// 跳过正在录制的（由活跃会话处理）/ Skip actively recording (handled by active sessions)
+		if entry.status.as_deref() == Some("recording") {
+			continue;
+		}
+
+		// 跳过活跃录制中的 stem（避免重复）。绝大多数时候没有活跃录制，仅在非空时
+		// 才计算 stem（字符串操作 × 数千条目的成本不为零）。
+		// Skip stems currently being recorded. Most of the time there are no active
+		// recordings, so the stem computation (string ops × thousands of entries) only
+		// runs when the set is non-empty.
+		if !active_stems.is_empty() {
+			let video_path = std::path::PathBuf::from(&entry.path);
+			let stem = crate::recording::meta::recording_stem(&video_path).unwrap_or("");
+			if active_stems.contains(stem) {
+				continue;
+			}
+		}
+
+		// 从 pp_queue 获取更精确的运行时状态（若有，叠加在缓存的 meta 状态之上）。
+		// Arc::make_mut 仅对实际需要修改的少数条目（后处理活跃中）克隆，其余条目
+		// 零成本共享缓存副本。
+		// Use runtime status from pp_queue if available (more accurate; overlaid on the
+		// cached meta status). Arc::make_mut clones only the few entries that actually
+		// need mutation (mid-post-processing); all others share the cached copy at
+		// zero cost.
+		if let Some(runtime_status) = state.pp_queue.get_status(&entry.path) {
+			Arc::make_mut(&mut entry).status = Some(runtime_status);
+		}
+
+		files.push(entry);
 	}
 
 	files.sort_by(|a, b| b.started_at.cmp(&a.started_at));
 	Ok(files)
+}
+
+/// 从单个 meta 文件派生录制列表条目（同步文件 IO，由 `MetaDerivedCache` 在条目失效时调用）。
+///
+/// 包含全部依赖 meta 内容与视频文件系统状态的工作：读取解析 meta、视频大小检查、
+/// size_bytes 回写副作用、模块输出存在性验证。动态状态（活跃录制、pp_queue 运行时
+/// 状态）不在此处理——它们在装配时叠加，避免缓存被高频运行时变化击穿。
+///
+/// meta 不可解析或缺少 video_path 时返回 `None`（不缓存，每次请求重试——损坏条目
+/// 通常极少且会被扫描修复）。
+///
+/// Derive a recording-list entry from a single meta file (synchronous file IO, invoked
+/// by the `MetaDerivedCache` when an entry goes stale).
+///
+/// Includes everything that depends on meta content and the video's filesystem state:
+/// reading and parsing the meta, video size checks, the size_bytes write-back side
+/// effect, and module-output existence verification. Dynamic state (active recordings,
+/// pp_queue runtime status) is not handled here — it is overlaid at assembly time, so
+/// the cache is not blown through by high-frequency runtime changes.
+///
+/// Returns `None` when the meta is unparseable or lacks a video_path (not cached —
+/// retried on every request; corrupt entries are rare and get repaired by the scan).
+///
+/// Params：
+/// - `meta_path` (`&Path`)：meta 文件路径 / Meta file path
+/// - `state` (`&Arc<AppState>`)：共享应用状态（size 回写占位用）/ Shared application state (for the size write-back reservation)
+fn derive_recording_entry_from_meta(
+	meta_path: &Path,
+	state: &Arc<AppState>,
+) -> Option<RecordingFile> {
+	let content = std::fs::read_to_string(meta_path).ok()?;
+	let meta: crate::recording::meta::VideoMeta = serde_json::from_str(&content).ok()?;
+
+	// video_path 是对应的视频文件或 session_dir 路径
+	// video_path points to the corresponding video file or session_dir
+	let vp_str = meta.video_path.as_deref()?.to_string();
+	let video_path = std::path::PathBuf::from(&vp_str);
+	// 与 meta 路径规则一致的 stem：目录为完整目录名，视频文件去掉扩展名
+	// Stem consistent with the meta path rule: full name for directories, extension stripped for files
+	let stem = crate::recording::meta::recording_stem(&video_path).unwrap_or("");
+
+	let is_dir = video_path.is_dir();
+	let size_bytes = if is_dir {
+		crate::recording::ffmpeg_util::dir_size_bytes(&video_path).unwrap_or(meta.size_bytes)
+	} else if video_path.exists() {
+		fs::metadata(&video_path)
+			.map(|m| m.len())
+			.unwrap_or(meta.size_bytes)
+	} else {
+		meta.size_bytes
+	};
+
+	let username = video_path
+		.parent()
+		.and_then(|p| p.file_name())
+		.and_then(|n| n.to_str())
+		.unwrap_or("unknown")
+		.to_string();
+
+	let name = if is_dir {
+		stem.to_string()
+	} else {
+		video_path
+			.file_name()
+			.and_then(|n| n.to_str())
+			.unwrap_or(stem)
+			.to_string()
+	};
+
+	// 若 meta 中 size_bytes 与实际不符，顺手更新。
+	// 读到的 meta 只是旧快照：后处理线程可能已在其后写入 pp_execution/pp_progress，
+	// 若用旧快照回写会覆盖这些字段（丢失更新）。因此回写前先按录制身份占位（与维护扫描
+	// 的 A3 方案一致）：已被后处理 claim、已有扫描占位或正在删除时占位失败，本次跳过回写
+	// （下次派生再更新）；占位持有到写回结束，期间新的 claim 会等待，删除也会等它
+	// 释放后才删文件与 meta，因此不会在删除后写回一份幽灵 meta。拿到占位后复查视频仍
+	// 存在，再重新读取最新 meta，只修改 size_bytes 后写回。写回会改动 meta 文件
+	// （mtime 变化），下一次派生自然获得最新内容，缓存行为自洽。
+	//
+	// Update size_bytes in meta if stale.
+	// The meta read here is only a stale snapshot: the post-processing thread may have
+	// written pp_execution/pp_progress since, and writing the snapshot back would
+	// overwrite them (lost update). So reserve the recording identity before writing
+	// back (same as the maintenance scan's A3 approach): the reservation fails while a
+	// post-processing claim, a scan reservation or a removal is in progress, and the
+	// write-back is skipped this time (the next derivation updates it). The reservation
+	// is held until the write-back finishes; new claims wait meanwhile and a deletion
+	// waits for it to be released before removing the files and meta, so no ghost meta
+	// is written back after a deletion. After reserving, re-check that the video still
+	// exists, then re-read the latest meta and only change size_bytes. The write-back
+	// modifies the meta file (mtime changes), so the next derivation naturally picks up
+	// the latest content — cache behavior is self-consistent.
+	if !is_dir
+		&& video_path.exists()
+		&& size_bytes != meta.size_bytes
+		&& size_bytes > 0
+		&& let Some(_reservation) = state
+			.pp_queue
+			.try_reserve(&crate::postprocess::queue::recording_key(&video_path))
+		&& video_path.exists()
+		&& let Some(mut fresh) = crate::recording::meta::read_meta(&video_path)
+	{
+		fresh.size_bytes = size_bytes;
+		crate::recording::meta::write_meta(&video_path, &fresh);
+	}
+
+	let module_outputs =
+		crate::recording::meta::extract_verified_module_outputs(meta.pp_execution.as_deref());
+
+	Some(RecordingFile {
+		name,
+		path: vp_str,
+		size_bytes,
+		started_at: meta.started_at,
+		is_recording: false,
+		record_duration_secs: None,
+		video_duration_secs: meta.video_duration_secs,
+		video_resolution: meta.video_resolution,
+		status: Some(meta.status),
+		pp_execution: meta.pp_execution,
+		pp_progress: meta.pp_progress,
+		segments_downloaded: meta.segments_downloaded,
+		segments_failed: meta.segments_failed,
+		username,
+		module_outputs,
+	})
 }
 
 /// 删除录制时等待后处理退出的最长时间 / Max time to wait for post-processing to stop when deleting
@@ -286,14 +342,14 @@ enum DeleteWaitBlocker {
 /// waiting; otherwise try to obtain the recording's removal execution right, and keep waiting
 /// while another removal request holds it. Both waits share one `timeout`; on timeout the
 /// last round's blocker is returned.
-fn wait_for_removal_turn<'q>(
-	queue: &'q PpQueue,
+fn wait_for_removal_turn(
+	queue: &std::sync::Arc<PpQueue>,
 	key: &str,
 	is_busy: &dyn Fn() -> bool,
 	on_busy: &dyn Fn(),
 	timeout: Duration,
 	poll: Duration,
-) -> std::result::Result<PpRemovalExecution<'q>, DeleteWaitBlocker> {
+) -> std::result::Result<PpRemovalExecution, DeleteWaitBlocker> {
 	let deadline = Instant::now() + timeout;
 	loop {
 		let blocker = if is_busy() {

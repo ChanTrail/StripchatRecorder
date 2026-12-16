@@ -12,57 +12,56 @@ use axum::{
 use serde::Deserialize;
 use std::sync::Arc;
 
-pub async fn list_recordings(AxumState(s): AxumState<ServerState>) -> ApiResult<serde_json::Value> {
+/// 录制文件列表（直接序列化结构体，避免 `serde_json::to_value` 构建中间 DOM 树
+/// 再二次序列化的双重开销——大库存量下响应体达数 MB，中间层成本占一半以上）。
+/// The recordings list (serializes the structs directly, avoiding the double cost of
+/// building an intermediate DOM tree with `serde_json::to_value` and then serializing
+/// it again — at large-library scale the response body is several MB and the
+/// intermediate layer accounts for over half the cost).
+pub async fn list_recordings(
+	AxumState(s): AxumState<ServerState>,
+) -> Result<impl axum::response::IntoResponse, ApiError> {
 	let state = Arc::clone(&s.app_state);
 	let recorder = Arc::clone(&s.recorder);
-	let files = tokio::task::spawn_blocking(move || {
-		crate::recording::service::list_recordings_inner(&state, &recorder)
+	let cache = Arc::clone(&s.recordings_response_cache);
+	// TTL 字节缓存 + 单飞：churn 期间事件驱动的重载会把请求速率推到每秒数次，
+	// 每次"全量装配 + 序列化数 MB JSON"重复且相同的开销被缓存吸收；并发请求
+	// 在互斥锁上等待并共享一次计算（详见 SerializedResponseCache 文档）。
+	// TTL bytes cache + single-flight: during churn, event-driven reloads push the
+	// request rate to several per second; the repeated identical cost of
+	// "full assembly + serializing multi-MB JSON" is absorbed by the cache, and
+	// concurrent requests wait on the mutex and share a single computation
+	// (see SerializedResponseCache docs).
+	let bytes = tokio::task::spawn_blocking(move || {
+		cache.get_or_compute(|| {
+			let files = crate::recording::service::list_recordings_inner(&state, &recorder)?;
+			serde_json::to_vec(&files).map_err(std::io::Error::other)
+		})
 	})
 	.await
 	.map_err(|e| ApiError(e.to_string()))?
 	.map_err(|e| ApiError(e.to_string()))?;
-	Ok(Json(serde_json::to_value(files).unwrap()))
+	// 字节已是序列化好的 JSON，直接按 application/json 返回，避免二次解析/序列化
+	// The bytes are already-serialized JSON — serve them verbatim as
+	// application/json, avoiding a second parse/serialize round-trip
+	// `Bytes` 实现了 IntoResponse 所需的 Body 转换，克隆句柄零拷贝
+	// `Bytes` converts into the response body with zero-copy handle clones
+	Ok((
+		[(axum::http::header::CONTENT_TYPE, "application/json")],
+		bytes,
+	))
 }
 
 pub async fn get_merging_dirs_handler(
 	AxumState(s): AxumState<ServerState>,
 ) -> ApiResult<serde_json::Value> {
-	let make_entry = |path: &std::path::PathBuf, status: &str| {
-		let path_str = path.to_string_lossy().to_string();
-		let stem = path
-			.file_name()
-			.and_then(|n| n.to_str())
-			.unwrap_or("")
-			.to_string();
-		let username = path
-			.parent()
-			.and_then(|p| p.file_name())
-			.and_then(|n| n.to_str())
-			.unwrap_or("unknown")
-			.to_string();
-		serde_json::json!({
-			"session_dir": path_str,
-			"username": username,
-			"stem": stem,
-			"status": status,
-		})
-	};
-
-	let mut result: Vec<serde_json::Value> = s
-		.recorder
-		.merging_dirs
-		.read()
-		.iter()
-		.map(|p| make_entry(p, "merging"))
-		.collect();
-	result.extend(
-		s.recorder
-			.waiting_merge_dirs
-			.read()
-			.iter()
-			.map(|p| make_entry(p, "waiting")),
-	);
-	Ok(Json(serde_json::json!(result)))
+	// 核心逻辑在 lib 层共享实现（含 merged_path/merge_format），两端薄壳。
+	// The core logic lives in the shared lib implementation (including
+	// merged_path/merge_format); both ends are thin shells.
+	let entries = crate::recording::merging_info::get_merging_dirs_info(&s.app_state, &s.recorder);
+	Ok(Json(
+		serde_json::to_value(entries).unwrap_or_else(|_| serde_json::json!([])),
+	))
 }
 
 #[derive(Deserialize)]
@@ -152,33 +151,44 @@ pub struct FileQuery {
 /// only whether it's a genuinely current, legitimate output of a specific module for a
 /// specific recording — which is unaffected by any custom output directory setting.
 pub async fn serve_output_file(Query(q): Query<FileQuery>) -> impl IntoResponse {
-	let video_path = std::path::Path::new(&q.video_path);
-	let meta = match crate::recording::meta::read_meta(video_path) {
-		Some(m) => m,
-		None => return (StatusCode::NOT_FOUND, "recording not found").into_response(),
-	};
-	let outputs =
-		crate::recording::meta::extract_verified_module_outputs(meta.pp_execution.as_deref());
-	let output_path = match outputs.get(&q.module_id) {
-		Some(p) => p,
-		None => return (StatusCode::NOT_FOUND, "module output not found").into_response(),
-	};
+	// meta 读取、输出验证与整个文件体的读取都是同步 IO——预览图可达 MB 级，
+	// 磁盘被后处理占满时在 async worker 上读取会卡住 worker、拖慢全部并发请求，
+	// 因此整体移入 blocking 线程
+	// The meta read, output verification and the whole file-body read are all
+	// synchronous IO — preview images can reach MB scale, and reading them on an
+	// async worker while the disk is saturated by post-processing parks the worker
+	// and slows every concurrent request, so the whole body moves onto a blocking thread
+	tokio::task::spawn_blocking(move || {
+		let video_path = std::path::Path::new(&q.video_path);
+		let meta = match crate::recording::meta::read_meta(video_path) {
+			Some(m) => m,
+			None => return (StatusCode::NOT_FOUND, "recording not found").into_response(),
+		};
+		let outputs =
+			crate::recording::meta::extract_verified_module_outputs(meta.pp_execution.as_deref());
+		let output_path = match outputs.get(&q.module_id) {
+			Some(p) => p.clone(),
+			None => return (StatusCode::NOT_FOUND, "module output not found").into_response(),
+		};
 
-	let data = match std::fs::read(output_path) {
-		Ok(d) => d,
-		Err(_) => return (StatusCode::NOT_FOUND, "file not found").into_response(),
-	};
+		let data = match std::fs::read(&output_path) {
+			Ok(d) => d,
+			Err(_) => return (StatusCode::NOT_FOUND, "file not found").into_response(),
+		};
 
-	let ext = std::path::Path::new(output_path)
-		.extension()
-		.and_then(|e| e.to_str())
-		.unwrap_or("");
-	let mime = match ext {
-		"webp" => "image/webp",
-		"jpg" | "jpeg" => "image/jpeg",
-		"png" => "image/png",
-		_ => "application/octet-stream",
-	};
+		let ext = std::path::Path::new(&output_path)
+			.extension()
+			.and_then(|e| e.to_str())
+			.unwrap_or("");
+		let mime = match ext {
+			"webp" => "image/webp",
+			"jpg" | "jpeg" => "image/jpeg",
+			"png" => "image/png",
+			_ => "application/octet-stream",
+		};
 
-	([(header::CONTENT_TYPE, mime)], data).into_response()
+		([(header::CONTENT_TYPE, mime)], data).into_response()
+	})
+	.await
+	.unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "task failed").into_response())
 }

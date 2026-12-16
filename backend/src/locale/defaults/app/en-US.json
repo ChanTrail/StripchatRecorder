@@ -188,7 +188,9 @@
 			"resolution": "Resolution"
 		},
 		"group": {
-			"fileCount": "{count} file(s)"
+			"fileCount": "{count} file(s)",
+			"showMore": "Show more ({count} hidden)",
+			"showAll": "Show all"
 		},
 		"status": {
 			"recording": "Recording",
@@ -376,7 +378,7 @@
 		"write": "W",
 		"summary": {
 			"totalCpu": "Total CPU",
-			"ofAllCores": "{pct}% of {n} cores",
+			"cores": "{n} cores",
 			"totalMem": "Total Memory",
 			"procCount": "Processes",
 			"gpu": "Total GPU",
@@ -396,7 +398,7 @@
 			"pid": "PID",
 			"role": "Role",
 			"cpu": "CPU",
-			"cpuHint": "100% = one fully-loaded core; may exceed 100% on multi-core",
+			"cpuHint": "Share of whole-machine CPU (same scale as Task Manager); 100% = all cores fully loaded",
 			"gpu": "GPU",
 			"gpuHint": "Sum of GPU engine utilization; may exceed 100%",
 			"vram": "VRAM",
@@ -546,12 +548,12 @@
 			"hint": "Press Enter or click elsewhere to confirm after change"
 		},
 		"communityProxy": {
-			"label": "Community Proxy (for downloading community module files, leave empty to disable)",
+			"label": "Community Proxy (GitHub access: community module downloads and app updates, leave empty to disable)",
 			"placeholder": "127.0.0.1:10808",
 			"hint": "Press Enter or click elsewhere to confirm after change"
 		},
 		"communityMirror": {
-			"label": "Community Mirror (prefix for GitHub URLs, leave empty to disable)",
+			"label": "GitHub Mirror (prefix for GitHub URLs — applies to modules/FFmpeg/app updates, leave empty to disable)",
 			"placeholder": "ghproxy.com",
 			"hint": "When both community proxy and mirror are set, the proxy will be used to access the mirror"
 		},
@@ -920,6 +922,7 @@
 		"updateNone": "Already up to date",
 		"updateFailed": "Update check failed",
 		"download": "Download update",
+		"downloading": "Downloading, please wait…",
 		"downloadProgress": "Downloading {pct}%",
 		"downloadProgressBytes": "Downloading {mb} MB…",
 		"downloadDone": "Download complete",
@@ -928,8 +931,8 @@
 		"downloadNoAsset": "No package available for your platform. Please download manually from GitHub.",
 		"installing": "Installing, please wait…",
 		"installingHint": "Extracting and replacing program files",
-		"updateDone": "Update complete, restarting…",
-		"updateDoneHint": "Server will restart shortly, page will reconnect automatically",
+		"updateDone": "Update handed over — the app will exit shortly…",
+		"updateDoneHint": "The update is ready and the app will restart automatically",
 		"updateError": "Update failed: {message}",
 		"updateStart": "Start update",
 		"changelog": "Changelog",

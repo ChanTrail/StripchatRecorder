@@ -17,14 +17,12 @@
 //!   updates → [`super::blocking`] install inside `spawn_blocking` → terminal
 //!   event and completion milestone
 
-use super::super::net::{download_proxy, http_client};
+use super::super::net::download_proxy;
 use super::super::progress::{emit_progress, emit_terminal};
 use super::super::release::{FFmpegDownloadChoice, read_marker, resolve_asset};
-use super::super::{
-	DOWNLOAD_DIR_NAME, DOWNLOAD_TIMEOUT_SECS, INSTALL_MUTEX, RELEASE_BASE, STAGING_DIR_NAME,
-};
+use super::super::{DOWNLOAD_DIR_NAME, INSTALL_MUTEX, RELEASE_BASE, STAGING_DIR_NAME};
 use super::blocking::blocking_install;
-use super::fetch::{download_archive, fetch_checksum};
+use super::fetch::download_archive;
 use super::idle::wait_for_idle;
 use crate::config::app_state::AppState;
 use crate::core::emitter::Emitter;
@@ -100,7 +98,10 @@ pub(in crate::ffmpeg::download) async fn install(
 			.await;
 	let res = match inner {
 		Ok(res) => res,
-		Err(join_err) => Err(AppError::Other(format!("安装任务崩溃: {}", join_err))),
+		Err(join_err) => Err(AppError::Other(crate::tl!(
+			"ffmpeg.installTaskCrashed",
+			error = join_err
+		))),
 	};
 	match res {
 		Ok(()) => Ok(()),
@@ -197,9 +198,21 @@ async fn install_inner(
 	let checksum_url =
 		crate::postprocess::community::apply_mirror(&checksum_url, mirror.as_deref());
 
-	let client = http_client(proxy.as_deref(), DOWNLOAD_TIMEOUT_SECS)?;
-
-	let expected_sha = fetch_checksum(&client, checksum_url).await?;
+	// 校验文件经同一 dl 栈获取——FFmpeg 下载链不再有第二个 HTTP 客户端 /
+	// The checksum file is fetched through the same dl stack — the FFmpeg
+	// download chain no longer carries a second HTTP client
+	let proxy_for_dl = proxy.clone();
+	let checksum_text = {
+		let url = checksum_url.clone();
+		tokio::task::spawn_blocking(move || {
+			stripchat_dl::download_text(&url, proxy_for_dl.as_deref())
+		})
+		.await
+		.map_err(|e| AppError::Other(crate::tl!("ffmpeg.checksumTaskFailed", error = e)))?
+		.map_err(|e| AppError::Other(crate::tl!("ffmpeg.checksumFetchFailed", error = e)))?
+	};
+	let expected_sha = stripchat_dl::parse_sha256_file(&checksum_text)
+		.ok_or_else(|| AppError::Other(crate::tl!("ffmpeg.checksumInvalid")))?;
 
 	// ── 下载压缩包到 tools/.download/ ──
 	// Download the archive into tools/.download/
@@ -214,15 +227,16 @@ async fn install_inner(
 	fs::create_dir_all(&download_dir)?;
 	let archive_path = download_dir.join(&archive_name);
 
-	let actual_sha =
-		download_archive(kind, &client, archive_url, &archive_path, store, emitter).await?;
-
-	if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-		return Err(AppError::Other(format!(
-			"FFmpeg 压缩包校验失败（期望 {}，实际 {}）",
-			expected_sha, actual_sha
-		)));
-	}
+	download_archive(
+		kind,
+		proxy.as_deref(),
+		archive_url,
+		&archive_path,
+		&expected_sha,
+		store,
+		emitter,
+	)
+	.await?;
 
 	// 自动更新在替换前等待空闲（下载期间可能已有录制/模块拉起了 ffmpeg）：
 	// 忙碌时先广播 Idle 让前端收起 toast，而不是挂着 "Installing" 状态等几小时。
@@ -251,7 +265,7 @@ async fn install_inner(
 	// `Installing{pct}` via the report callback
 	let report_store = Arc::clone(store);
 	let report_emitter = Arc::clone(emitter);
-	let sha_owned = actual_sha.clone();
+	let sha_owned = expected_sha.clone();
 	let version = tokio::task::spawn_blocking(move || {
 		let report = |pct: Option<u8>| {
 			emit_progress(
@@ -263,7 +277,7 @@ async fn install_inner(
 		blocking_install(&archive_path, &spec, &tools, &sha_owned, &report)
 	})
 	.await
-	.map_err(|e| AppError::Other(format!("安装任务崩溃: {}", e)))??;
+	.map_err(|e| AppError::Other(crate::tl!("ffmpeg.installTaskCrashed", error = e)))??;
 
 	emit_terminal(store, emitter, FFmpegProgress::Done { kind });
 	// 里程碑入库：安装/更新完成（带版本号），启动安装的无人值守场景下

@@ -16,7 +16,8 @@ use std::path::Path;
 /// 后续若确实孤立会被 [`super::cleanup::cleanup_orphaned_meta_files`] 处理，但由于本函数仅基于文件
 /// 内容判断而非路径存在性，跳过不会误删任何数据）。已经位于子目录下的文件不受影响。
 ///
-/// 应在程序启动时、任何其他 meta 扫描/读取发生之前调用一次；重复调用是幂等的——
+/// 在输出目录维护任务链的最前端执行（首次扫描之前，见
+/// `server::scheduler::start_output_dir_maintenance`）；重复调用是幂等的——
 /// 已迁移的文件不再存在于根目录，不会被再次处理。
 ///
 /// One-shot migration: move legacy flat meta files directly under `meta_dir()` root
@@ -30,9 +31,9 @@ use std::path::Path;
 /// acts based on file content rather than path existence, skipping never deletes data).
 /// Files already inside a subdirectory are untouched.
 ///
-/// Must be called once at startup, before any other meta scan/read happens; repeated
-/// calls are idempotent — migrated files no longer exist at the root and won't be
-/// reprocessed.
+/// Runs at the front of the output-dir maintenance task chain (before the first scan, see
+/// `server::scheduler::start_output_dir_maintenance`); repeated calls are idempotent —
+/// migrated files no longer exist at the root and won't be reprocessed.
 pub fn migrate_flat_meta_files() -> usize {
 	let dir = meta_dir();
 	let entries = match std::fs::read_dir(&dir) {
@@ -112,13 +113,40 @@ pub fn migrate_flat_meta_files() -> usize {
 	migrated
 }
 
+/// 截断 stem 迁移的完成标记文件名（位于 meta 根目录下）。
+///
+/// 迁移本质上是单次操作：截断文件名的 meta 只可能由旧版本进程产生，一旦整轮扫描
+/// 没有任何 rename 失败，之后启动时再做全量扫描就是纯浪费（大库存量下每次启动都要
+/// 读取并解析全部 meta）。因此完成后写入该标记文件，存在则整轮跳过。
+/// rename 失败（可能是暂时性 IO 错误）时不写标记，下次启动重试；
+/// 而目标已存在/无法解析/缺 `video_path` 的跳过都是确定性结果，不阻止标记写入。
+/// 已知取舍：用户降级运行旧版本再升级回新版本时，降级期间新产生的截断 meta 不会被
+/// 迁移（降级场景本就不受支持）。
+///
+/// Completion marker file name for the truncated-stem migration (under the meta root).
+///
+/// The migration is inherently one-shot: truncated-name metas can only be produced by
+/// old-version processes, so once a full scan completes without any rename failure,
+/// rescanning every meta on every later startup is pure waste (with a large library that
+/// means reading and parsing every meta file each launch). The marker file is therefore
+/// written on completion and short-circuits later runs. It is NOT written when a rename
+/// failed (a possibly transient IO error), so the next startup retries; skips caused by an
+/// existing target / unparseable content / a missing `video_path` are deterministic and do
+/// not block the marker. Known trade-off: if the user downgrades to an old version and
+/// later upgrades again, truncated metas created during the downgrade are never migrated
+/// (downgrading is unsupported anyway).
+const TRUNCATED_STEM_MIGRATION_DONE: &str = ".truncated-stem-migration-v1.done";
+
 /// 一次性迁移：把按旧 stem 规则（`file_stem()`）截断文件名的 meta 重命名为新规则
 /// （[`super::super::model::recording_stem`]）下的文件名（B16 兼容）。
 ///
 /// 旧规则会把含 `.` 用户名的 session_dir（如 `a.b_20240101_120000`）截断成 `a.json`。
 /// 判断依据是 meta 自身的 `video_path`（见 [`legacy_truncated_meta_target`]）；普通用户名
 /// 不受影响。只在同一目录内 rename，不删除任何文件；目标已存在时保留原文件并记录警告。
-/// 必须在首次扫描前调用（两端启动时都会调用），重复调用是幂等的。
+/// 在输出目录维护任务链的最前端执行（首次扫描之前，见
+/// `server::scheduler::start_output_dir_maintenance`），重复调用是幂等的。
+/// 整轮无 rename 失败时写入完成标记（见 [`TRUNCATED_STEM_MIGRATION_DONE`]），
+/// 之后启动直接跳过，不再每次全量读取所有 meta。
 ///
 /// One-shot migration: rename meta files whose names were truncated by the old stem rule
 /// (`file_stem()`) to the name under the new rule ([`super::super::model::recording_stem`]) (B16
@@ -128,8 +156,12 @@ pub fn migrate_flat_meta_files() -> usize {
 /// `a.b_20240101_120000`) to `a.json`. The decision is based on the meta's own
 /// `video_path` (see [`legacy_truncated_meta_target`]); plain usernames are unaffected.
 /// Only renames within the same directory and never deletes files; when the target
-/// already exists the original is kept and a warning is logged. Must be called before the
-/// first scan (both ends call it at startup); repeated calls are idempotent.
+/// already exists the original is kept and a warning is logged. Runs at the front of the
+/// output-dir maintenance task chain (before the first scan, see
+/// `server::scheduler::start_output_dir_maintenance`); repeated calls are idempotent.
+/// Once a pass finishes without any rename failure a completion marker is written (see
+/// [`TRUNCATED_STEM_MIGRATION_DONE`]), so later startups skip the scan entirely instead
+/// of re-reading every meta file each time.
 pub fn migrate_truncated_stem_meta_files() -> usize {
 	migrate_truncated_stem_meta_files_in(&meta_dir())
 }
@@ -137,7 +169,17 @@ pub fn migrate_truncated_stem_meta_files() -> usize {
 /// [`migrate_truncated_stem_meta_files`] 的实现，作用于指定 meta 根目录。
 /// Implementation of [`migrate_truncated_stem_meta_files`] for the given meta root.
 fn migrate_truncated_stem_meta_files_in(root: &Path) -> usize {
+	// 完成标记存在时整轮跳过 / Skip the whole pass when the completion marker exists
+	let marker = root.join(TRUNCATED_STEM_MIGRATION_DONE);
+	if marker.exists() {
+		return 0;
+	}
+
 	let mut count = 0usize;
+	// rename 失败计数：唯一可能在下一次启动修复的失败类型，决定是否写完成标记
+	// Rename failure count: the only failure type a later startup could fix, and the
+	// deciding factor for writing the completion marker
+	let mut rename_failures = 0usize;
 	for file in list_all_meta_paths_in(root) {
 		let Ok(content) = std::fs::read_to_string(&file) else {
 			continue;
@@ -175,6 +217,7 @@ fn migrate_truncated_stem_meta_files_in(root: &Path) -> usize {
 				count += 1;
 			}
 			Err(e) => {
+				rename_failures += 1;
 				tracing::warn!(
 					"{}",
 					crate::tl!(
@@ -188,6 +231,24 @@ fn migrate_truncated_stem_meta_files_in(root: &Path) -> usize {
 	}
 	if count > 0 {
 		tracing::info!("{}", crate::tl!("meta.migrationStemDone", count = count));
+	}
+
+	// 无 rename 失败时写完成标记：之后的启动不再全量扫描。
+	// 标记写入失败仅记警告——代价只是下次启动再多扫描一遍，不影响正确性。
+	// Write the completion marker when no rename failed, so later startups skip the
+	// full scan. A failed marker write only logs a warning — the cost is one extra
+	// scan on the next startup, correctness is unaffected.
+	if rename_failures == 0
+		&& let Err(e) = std::fs::write(&marker, b"done\n")
+	{
+		tracing::warn!(
+			"{}",
+			crate::tl!(
+				"meta.migrationStemMarkerFailed",
+				path = marker.display(),
+				error = e
+			)
+		);
 	}
 	count
 }

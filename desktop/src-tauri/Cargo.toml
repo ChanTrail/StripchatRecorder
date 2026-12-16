@@ -1,6 +1,6 @@
 [package]
 name = "stripchat-recorder-desktop"
-version = "0.5.5"
+version = "0.6.0"
 description = "Stripchat Stream Recorder (Desktop)"
 authors = ["ChanTrail"]
 edition = "2024"
@@ -8,6 +8,10 @@ edition = "2024"
 [lib]
 name = "stripchat_recorder_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "StripchatRecorder-Desktop"
+path = "src/main.rs"
 
 # 便携版特性：tauri build -- --features portable（Windows 配 --no-bundle、
 # Linux 配 --bundles appimage）产出的构建把数据根目录（config/、modules/、

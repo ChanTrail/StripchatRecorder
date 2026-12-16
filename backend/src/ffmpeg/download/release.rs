@@ -5,7 +5,6 @@
 //!   `linux-arm64.tar.xz` 等）
 //! - [`BuildMarker`] / [`read_marker`] / [`write_marker`]：`tools/ffmpeg-build.json`
 //!   安装标记——只带标记的 tools 副本才是"本程序安装"，自动更新才敢替换
-//! - [`parse_sha256_file`]：sha256sum 格式校验文件的解析（小写 64 位十六进制）
 //!
 //! - [`build_platform`] / [`platform_pair`] / [`archive_file_name`]: host-platform
 //!   to FFmpeg-Builds-Full release asset mapping (`windows-x86_64.7z`,
@@ -13,7 +12,6 @@
 //! - [`BuildMarker`] / [`read_marker`] / [`write_marker`]: the
 //!   `tools/ffmpeg-build.json` install marker — only a marked tools copy is
 //!   ours, and auto-update only replaces those
-//! - [`parse_sha256_file`]: sha256sum checksum-file parsing (lowercase 64-hex)
 
 use super::MARKER_FILE_NAME;
 use crate::core::error::{AppError, Result};
@@ -252,17 +250,3 @@ pub(super) fn write_marker(
 }
 
 // ─── 校验文件 / Checksum file ────────────────────────────────────────────────
-
-/// 解析 sha256sum 格式的校验文件内容，返回小写的哈希值。
-/// 取首个空白分隔的字段，必须是 64 位十六进制。
-///
-/// Parse sha256sum-format checksum content, returning the lowercased hash.
-/// Takes the first whitespace-separated token, which must be 64 hex digits.
-pub(super) fn parse_sha256_file(content: &str) -> Option<String> {
-	let token = content.split_whitespace().next()?;
-	if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-		Some(token.to_ascii_lowercase())
-	} else {
-		None
-	}
-}

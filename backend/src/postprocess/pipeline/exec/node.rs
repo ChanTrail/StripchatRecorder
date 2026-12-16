@@ -26,7 +26,13 @@ use super::node_io::{
 	spawn_stdout_reader,
 };
 use crate::config::app_state::exe_dir;
+// 仅 Windows 使用（taskkill 取消树杀块内）——非 Windows 编译时该 cfg
+// 块整体消失，无门槛导入会悬空 / Used only on Windows (inside the taskkill
+// cancel-tree block) — that cfg block vanishes entirely on other targets and
+// an ungated import would dangle
+#[cfg(target_os = "windows")]
 use crate::core::no_window::NoWindowExt;
+use crate::core::process_spawn::BackgroundSpawnExt;
 use crate::recording::meta::PpExecCode;
 use std::io::Write;
 use std::path::PathBuf;
@@ -108,10 +114,21 @@ pub(super) fn run_node(
 	if let Some(path) = crate::ffmpeg::path_env_with_tools() {
 		cmd.env("PATH", path);
 	}
+	// 后台批处理优先级：CREATE_NO_WINDOW + BELOW_NORMAL_PRIORITY_CLASS 一次合并设置。
+	// 模块（及其拉起的 ffmpeg 孙进程，Windows 默认继承优先级类）只消耗真正空闲的
+	// CPU 周期——大批量并发打满 CPU 时浏览器/UI 等交互进程仍可随时抢占，避免
+	// "整机卡顿、网页加载不出"；机器空闲时吞吐无损。I/O 优先级随线程优先级自动降低。
+	// Background batch priority: CREATE_NO_WINDOW + BELOW_NORMAL_PRIORITY_CLASS
+	// combined in a single flags write. Modules (and the ffmpeg grandchildren they
+	// spawn — Windows inherits the priority class by default) consume only genuinely
+	// idle CPU cycles — when mass concurrency saturates the CPU, interactive
+	// processes like browsers/UIs still preempt at will, preventing "whole-machine
+	// stutter, pages won't load"; throughput is unimpaired while the machine is idle.
+	// I/O priority degrades automatically with thread priority.
 	cmd.stdin(Stdio::piped())
 		.stdout(Stdio::piped())
 		.stderr(Stdio::piped())
-		.no_window();
+		.background_batch();
 
 	let mut child = match cmd.spawn() {
 		Ok(c) => c,

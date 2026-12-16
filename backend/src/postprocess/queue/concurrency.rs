@@ -3,13 +3,13 @@
 //! adjustment, permit acquisition and count queries.
 
 use super::{PpQueue, SyncPermit, resolve_concurrency};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 impl PpQueue {
 	/// 动态更新并发度（来自用户配置变更）。
 	///
 	/// 同时更新理论上限（`max_permits`），后续的 `adjust_for_load` 调用不会超过此值。
-	/// 调用后正在等待的任务会立即以新的许可数重新竞争。
+	/// 上限调高后唤醒派发器，让排队中的任务立即竞争新增的空闲许可。
 	/// 已持有许可正在运行的任务不受影响，继续运行直至完成。
 	///
 	/// `n = 0` 表示自动（由 `resolve_concurrency` 映射为 CPU 逻辑核心数，
@@ -18,9 +18,11 @@ impl PpQueue {
 	/// Dynamically update concurrency (from user config change).
 	///
 	/// Also updates the theoretical upper bound (`max_permits`); subsequent
-	/// `adjust_for_load` calls will never exceed this value.
+	/// `adjust_for_load` calls will never exceed this value. After the ceiling is
+	/// raised the dispatcher is woken so queued tasks immediately compete for the
+	/// newly freed permits.
 	///
-	/// `n = 0` means auto (= logical CPU count × 4, same as the manual cap)
+	/// `n = 0` means auto (= logical CPU count, same as the manual cap)
 	/// via `resolve_concurrency`.
 	///
 	/// Params：
@@ -30,6 +32,7 @@ impl PpQueue {
 		self.max_permits.store(permits, Ordering::Relaxed);
 		self.adjusted_permits.store(permits, Ordering::Relaxed);
 		self.semaphore.set_permits(permits);
+		self.notify_dispatcher();
 		tracing::debug!("{}", crate::tl!("postprocess.concurrencySet", n = permits));
 	}
 
@@ -68,6 +71,10 @@ impl PpQueue {
 		let new_permits = next_pp_permits(level, current, running, max);
 		self.adjusted_permits.store(new_permits, Ordering::Relaxed);
 		self.semaphore.set_permits(new_permits);
+		// 上限调高时排队任务可立即获得新空闲许可；调低时唤醒也无害（空转一轮）
+		// When the ceiling rises queued tasks can immediately take the newly freed
+		// permits; when it drops the extra wake-up is harmless (one idle round)
+		self.notify_dispatcher();
 		tracing::debug!(
 			"{}",
 			crate::tl!(
@@ -83,20 +90,16 @@ impl PpQueue {
 		);
 	}
 
-	/// 获取并发执行许可（阻塞直至有空闲槽位），并递增运行中计数。
-	/// 等待期间 `cancel` 被置位（[`cancel`](Self::cancel) 会同时唤醒等待者）时返回 `None`，
-	/// 排队中的任务因此能在取消后及时退出，而不必等到拿到许可。
+	/// 非阻塞尝试获取并发执行许可，并递增运行中计数。
+	/// 只由唯一的派发器调用：拿不到许可时返回 `None`，工作项留在待派发队列里
+	/// 等待下次唤醒，没有任何线程驻留等待许可。
 	///
-	/// Acquire a concurrency permit (blocks until a slot is free) and increment the running
-	/// count. Returns `None` if `cancel` gets set while waiting ([`cancel`](Self::cancel)
-	/// also wakes the waiters), so a queued task exits promptly after cancellation instead
-	/// of waiting until it obtains a permit.
-	///
-	/// Params：
-	/// - `cancel` (`&AtomicBool`)：该任务的取消标志 / The task's cancel flag
-	pub fn acquire_concurrency_permit(&self, cancel: &AtomicBool) -> Option<SyncPermit> {
-		self.semaphore
-			.acquire_cancellable(&self.running_count, cancel)
+	/// Try to acquire a concurrency permit without blocking, incrementing the running
+	/// count. Called only by the single dispatcher: returns `None` when no slot is
+	/// free and the work item stays in the pending queue until the next wake-up —
+	/// no thread is ever parked waiting for a permit.
+	pub fn try_acquire_permit(&self) -> Option<SyncPermit> {
+		self.semaphore.try_acquire(&self.running_count)
 	}
 
 	/// 当前实际正在运行（持有许可）的任务数。精确计数：acquire +1，permit drop -1。

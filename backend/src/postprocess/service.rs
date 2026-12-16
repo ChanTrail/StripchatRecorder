@@ -24,14 +24,17 @@
 //!
 //! 子模块划分 / Submodule layout:
 //! - [`entry`]：公开入口——录制身份原子 claim、入队、重复触发/删除拦截
-//! - [`execute`]：执行编排——并发许可、最新流水线回读、脏节点计算、DAG 执行与进度回调
+//! - [`dispatch`]：派发器——唯一实例，按并发许可把待派发工作项分发给执行线程
+//! - [`execute`]：执行编排——预取许可接收、最新流水线回读、脏节点计算、DAG 执行与进度回调
 //! - [`progress`]：执行期 meta 快照 SSE 推送辅助
 //! - [`finalize`]：收尾——结果合并、pp_execution 重建、视频探测补写、完成事件与失败通知
 //! - [`incremental`]：增量执行辅助（脏节点计算、预填输入、历史结果合并）
 //!
 //! - [`entry`]: public entry — atomic recording-identity claim, enqueueing,
 //!   duplicate-trigger/removal interception
-//! - [`execute`]: execution orchestration — concurrency permit, latest-pipeline
+//! - [`dispatch`]: dispatcher — the single instance handing pending work items
+//!   out to execution threads according to concurrency permits
+//! - [`execute`]: execution orchestration — pre-acquired permit handover, latest-pipeline
 //!   re-read, dirty-node computation, DAG execution with progress callbacks
 //! - [`progress`]: meta snapshot SSE push helper during execution
 //! - [`finalize`]: finalization — result merging, pp_execution rebuild, video
@@ -39,6 +42,7 @@
 //! - [`incremental`]: incremental-execution helpers (dirty-node computation,
 //!   pre-filled inputs, merging with previous results)
 
+mod dispatch;
 mod entry;
 mod execute;
 mod finalize;

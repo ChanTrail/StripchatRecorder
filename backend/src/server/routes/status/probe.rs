@@ -160,17 +160,17 @@ pub(super) fn to_item(
 	}
 }
 
-/// GitHub 探测客户端：沿用 api_proxy_url（更新检查同路径），显式禁用
-/// 环境代理避免意外回落 / Probe client for GitHub: rides api_proxy_url
-/// (same path as the update check) and explicitly disables env proxies
+/// GitHub 探测客户端：使用与更新检查相同的代理解析结果，显式禁用
+/// 环境代理避免意外回落 / Probe client for GitHub: uses the same proxy
+/// resolution as the update check, and explicitly disables env proxies
 /// when unset — no surprising fallback
 ///
 /// Params：
-/// - `proxy` (`Option<&str>`)：api_proxy_url 代理地址（空或 `None` = 直连）/
-///   api_proxy_url proxy address (empty or `None` = direct)
+/// - `proxy` (`Option<&str>`)：代理解析结果（空或 `None` = 直连）/
+///   resolved proxy address (empty or `None` = direct)
 pub(super) fn github_client(proxy: Option<&str>) -> reqwest::Client {
 	let mut builder = reqwest::Client::builder()
-		.user_agent("stripchat-recorder")
+		.user_agent("StripchatRecorder")
 		.timeout(PROBE_TIMEOUT)
 		.no_proxy();
 	if let Some(p) = proxy.filter(|s| !s.is_empty())

@@ -210,9 +210,11 @@ pub async fn collect_service_status(
 		}
 	}
 
-	// GitHub（api_proxy_url 通道，与更新检查一致）/ GitHub (api_proxy_url
-	// channel — same as the update check)
-	let gh = github_client(settings.api_proxy_url.as_deref());
+	// GitHub（与更新检查同一代理解析：community_proxy_url，空则直连）/
+	// GitHub (same proxy resolution as the update check: community_proxy_url, direct when empty)
+	let gh = github_client(
+		crate::update::resolve_github_proxy(settings.community_proxy_url.as_deref()).as_deref(),
+	);
 	for (id, url, ord) in [
 		("githubApi", GITHUB_API_URL, next_order()),
 		("githubWeb", GITHUB_WEB_URL, next_order()),

@@ -68,6 +68,7 @@ jobs:
             modules/notify_telegram -> ../../build_tmp/modules/notify_telegram/target
             modules/pp_utils -> ../../build_tmp/modules/pp_utils/target
             modules/segment_merge -> ../../build_tmp/modules/segment_merge/target
+            updater -> ../build_tmp/updater/target
           key: server-${{ matrix.platform }}
 
       # ── 系统依赖（仅 Linux）/ System libraries (Linux only) ──
@@ -117,6 +118,11 @@ jobs:
           echo "=== Package contents ==="
           find "$PKG" -type f | sort
           zip -r "$ARCHIVE" "$PKG"
+          # 自更新链的完整性信任锚：同名校验文件随 zip 一并发布（sha256sum
+          # 标准格式，主程序下载前读取）/ The integrity trust anchor of the
+          # self-update chain: a same-named checksum file ships alongside the
+          # zip (standard sha256sum format, read by the app pre-download)
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
           echo "archive=$ARCHIVE" >> "$GITHUB_ENV"
 
       # ── 打包（Windows）/ Assemble package (Windows) ──
@@ -132,13 +138,19 @@ jobs:
           Write-Host "=== Package contents ==="
           Get-ChildItem -Recurse $PKG | Select-Object FullName
           Compress-Archive -Path $PKG -DestinationPath $ARCHIVE
+          # 同 Unix 步骤注释——sha256sum 标准格式 / See the Unix step note —
+          # standard sha256sum format
+          $HASH = (Get-FileHash $ARCHIVE -Algorithm SHA256).Hash.ToLower()
+          "$HASH  $ARCHIVE" | Out-File -Encoding ascii -NoNewline "$ARCHIVE.sha256"
           "archive=$ARCHIVE" >> $env:GITHUB_ENV
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact-name }}
-          path: ${{ env.archive }}
+          path: |
+            ${{ env.archive }}
+            ${{ env.archive }}.sha256
           retention-days: 7
 
   # ── 主程序构建（其他平台）/ Server build (other platforms) ────────────────────
@@ -249,6 +261,7 @@ jobs:
             modules/notify_telegram -> ../../build_tmp/modules/notify_telegram/target
             modules/pp_utils -> ../../build_tmp/modules/pp_utils/target
             modules/segment_merge -> ../../build_tmp/modules/segment_merge/target
+            updater -> ../build_tmp/updater/target
           key: desktop-${{ matrix.platform }}
 
       # ── 平台系统依赖 / Platform-specific system dependencies ──
@@ -389,6 +402,11 @@ jobs:
             Copy-Item build\desktop\modules\* "$STAGE\modules\"
           }
           Compress-Archive -Path $STAGE -DestinationPath "build\desktop\${BASE}-portable.zip"
+          # 自更新链校验文件（与 server zip 同一格式/用途）/ Self-update
+          # checksum file (same format and purpose as the server zips)
+          $ZIP = "build\desktop\${BASE}-portable.zip"
+          $HASH = (Get-FileHash $ZIP -Algorithm SHA256).Hash.ToLower()
+          "$HASH  ${BASE}-portable.zip" | Out-File -Encoding ascii -NoNewline "$ZIP.sha256"
           Remove-Item -Recurse -Force $STAGE, build\desktop\portable
 
       # ── 上传 Linux 产物 / Upload Linux artifacts ──
@@ -428,6 +446,7 @@ jobs:
             build/desktop/nsis/*.exe
             build/desktop/nsis/*.exe.sig
             build/desktop/*-portable.zip
+            build/desktop/*-portable.zip.sha256
             build/desktop/modules-${{ matrix.platform }}.zip
           retention-days: 7
 
