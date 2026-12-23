@@ -213,6 +213,13 @@ pub(super) async fn poll_once(
 	}
 	let segments = parse_playlist(&playlist, url_prefix, &effective_mouflon_keys)?;
 
+	// URL 切换后的重编号裁决必须等看到新清单条目：有重叠 seq 时保留
+	// 旧偏移，避免重叠窗口被第二次计入累计时长。
+	// A post-swap renumber can only be decided after seeing the new
+	// playlist entries: overlapping seqs keep their old offsets so the
+	// overlap window is not counted twice in the cumulative duration.
+	seg_timeline.reconcile_renumber(segments.iter().map(|seg| seg.sequence));
+
 	// 清单滑窗缺口检测——两条路径：
 	//
 	// ① 媒体序号覆盖（首选）：`#EXT-X-MEDIA-SEQUENCE` 是发布侧"已下发

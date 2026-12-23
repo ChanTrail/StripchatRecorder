@@ -87,6 +87,8 @@ pub(super) struct SegTimeline {
 	offsets: HashMap<u32, f64>,
 	/// 已登记条目的累计时长端点 / cumulative duration edge of registered entries
 	end: f64,
+	/// 是否存在待按新清单内容裁决的重编号 / whether a renumber decision is waiting for the new playlist entries
+	renumber_pending: bool,
 }
 
 impl SegTimeline {
@@ -109,14 +111,54 @@ impl SegTimeline {
 		off
 	}
 
-	/// 清单重编号（URL 切换/发布侧重基线）后调用：丢弃旧 seq 映射，
-	/// 但累计端点保留——时间轴单向推进，新编号条目继续排在端点之后。
+	/// 清单重编号（URL 切换/发布侧重基线）后调用：先只挂起裁决，不在
+	/// 此处直接清空映射。URL 切换时新清单条目尚未取到，而跨 TLD 的同一
+	/// 直播通常会继续列出大量相同 seq；若立即清空，重叠条目会被再次
+	/// 登记并重复占用时长，使下一条新分片的 tfdt 额外后移整个重叠窗口。
 	/// Called after playlist renumbering (URL swap / publisher rebase):
-	/// drops the old seq map but keeps the accumulated edge — the
-	/// timeline only moves forward and renumbered entries keep landing
-	/// after it.
+	/// only suspend the decision here instead of clearing the map
+	/// immediately. The new playlist entries are not known at swap time,
+	/// and the same stream across TLDs usually keeps listing many identical
+	/// seqs; clearing now would register those overlapping entries again,
+	/// double-count their durations and push the next new segment's tfdt
+	/// forward by the whole overlap window.
 	pub(super) fn renumber(&mut self) {
-		self.offsets.clear();
+		self.renumber_pending = true;
+	}
+
+	/// 用 URL 切换后的首份非空清单裁决重编号：只要仍有一个 seq 与旧
+	/// 映射重叠，就说明条目身份连续，必须保留旧偏移；完全无重叠才可
+	/// 视为真正重编号并丢弃旧映射。累计端点始终保留，保证时间轴单向
+	/// 推进。空清单无法裁决，保持挂起到下一轮。
+	/// Decide a pending renumber with the first non-empty playlist after
+	/// the URL swap: one overlapping seq is enough to prove entry identity
+	/// continuity, so the old offsets must be kept; only a total mismatch
+	/// is treated as a real renumber and drops the old map. The cumulative
+	/// edge is always kept so the timeline moves forward monotonically. An
+	/// empty playlist cannot decide anything and leaves the decision pending.
+	///
+	/// Params：
+	/// - `sequences` (`impl IntoIterator<Item = u32>`)：新清单列出的分片序号 / segment sequences listed by the new playlist
+	pub(super) fn reconcile_renumber(&mut self, sequences: impl IntoIterator<Item = u32>) {
+		if !self.renumber_pending {
+			return;
+		}
+		let mut saw_entry = false;
+		let mut overlaps = false;
+		for seq in sequences {
+			saw_entry = true;
+			if self.offsets.contains_key(&seq) {
+				overlaps = true;
+				break;
+			}
+		}
+		if !saw_entry {
+			return;
+		}
+		self.renumber_pending = false;
+		if !overlaps {
+			self.offsets.clear();
+		}
 	}
 
 	/// 会话轮转：全新时间轴归零。
@@ -124,6 +166,7 @@ impl SegTimeline {
 	pub(super) fn reset(&mut self) {
 		self.offsets.clear();
 		self.end = 0.0;
+		self.renumber_pending = false;
 	}
 }
 
@@ -391,5 +434,64 @@ async fn segment_job(
 			);
 			SegReport::DownloadFailed
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::SegTimeline;
+
+	/// 重编号后仍有重叠 seq：保留首次偏移，重叠窗口不得重复占用时长。
+	/// Overlapping seqs after renumbering: keep the first offsets and never
+	/// charge the overlap window a second time.
+	#[test]
+	fn renumber_with_overlap_preserves_offsets() {
+		let mut timeline = SegTimeline::default();
+		assert_eq!(timeline.register(100, 2.0), 0.0);
+		assert_eq!(timeline.register(101, 2.0), 2.0);
+		assert_eq!(timeline.register(102, 2.0), 4.0);
+
+		timeline.renumber();
+		timeline.reconcile_renumber([101, 102, 103]);
+
+		assert_eq!(timeline.register(101, 2.0), 2.0);
+		assert_eq!(timeline.register(102, 2.0), 4.0);
+		assert_eq!(timeline.register(103, 2.0), 6.0);
+		assert_eq!(timeline.register(104, 2.0), 8.0);
+	}
+
+	/// 完全无重叠才算真正重编号：丢弃旧映射，但新条目仍排在既有累计
+	/// 端点之后，时间轴不回退。
+	/// A total mismatch is a real renumber: drop the old map while new
+	/// entries still land after the existing cumulative edge, so the
+	/// timeline never moves backward.
+	#[test]
+	fn renumber_without_overlap_rebases_entry_identity_only() {
+		let mut timeline = SegTimeline::default();
+		assert_eq!(timeline.register(100, 2.0), 0.0);
+		assert_eq!(timeline.register(101, 2.0), 2.0);
+
+		timeline.renumber();
+		timeline.reconcile_renumber([200, 201]);
+
+		assert_eq!(timeline.register(200, 2.0), 4.0);
+		assert_eq!(timeline.register(201, 2.0), 6.0);
+	}
+
+	/// 空清单不能裁决重编号，挂起状态必须保留到下一份非空清单。
+	/// An empty playlist cannot decide a renumber; the pending state must
+	/// survive until the first non-empty playlist arrives.
+	#[test]
+	fn empty_playlist_keeps_renumber_pending() {
+		let mut timeline = SegTimeline::default();
+		assert_eq!(timeline.register(100, 2.0), 0.0);
+		assert_eq!(timeline.register(101, 2.0), 2.0);
+
+		timeline.renumber();
+		timeline.reconcile_renumber(std::iter::empty());
+		timeline.reconcile_renumber([101, 102]);
+
+		assert_eq!(timeline.register(101, 2.0), 2.0);
+		assert_eq!(timeline.register(102, 2.0), 4.0);
 	}
 }

@@ -3,16 +3,23 @@
  *
  * 管理录制文件列表的加载、分组、排序、选择和计时功能。
  * 文件按主播用户名分组，支持多列排序，并为正在录制的文件提供实时计时器。
+ * 分组折叠状态仅记录用户收起的主播，并持久化到浏览器 localStorage。
  * 所有状态（录制中/合并中/后处理等）均来自后端 meta 文件的 `status` 字段。
  *
  * Manages loading, grouping, sorting, selection, and timing of recording files.
  * Files are grouped by streamer username, support multi-column sorting,
  * and provide a real-time timer for actively recording files.
+ * Group collapse state records only user-collapsed streamers and is persisted
+ * in browser localStorage.
  * All status (recording/merging/post-processing etc.) comes from the `status` field in backend meta files.
  */
 
 import { ref, computed } from "vue";
 import { call } from "@/lib/api";
+import {
+	loadCollapsedRecordingGroups,
+	saveCollapsedRecordingGroups,
+} from "@/lib/collapsedRecordingGroups";
 import type { RecordingFile } from "@/types/recordings";
 import { ArrowUpDown, ArrowUp, ArrowDown } from "@lucide/vue";
 
@@ -56,8 +63,15 @@ export function useRecordings() {
 	const elapsed = ref<Record<string, number>>({});
 	/** 已选中的文件路径集合 / Set of selected file paths */
 	const selected = ref<Set<string>>(new Set());
-	/** 已折叠的分组用户名集合 / Set of collapsed group usernames */
-	const collapsedGroups = ref<Set<string>>(new Set());
+	/**
+	 * 已折叠的分组用户名集合。
+	 * 初始值来自浏览器 localStorage；未持久化的分组默认展开。
+	 *
+	 * Set of collapsed group usernames.
+	 * The initial value comes from browser localStorage; groups not persisted
+	 * there are expanded by default.
+	 */
+	const collapsedGroups = ref<Set<string>>(loadCollapsedRecordingGroups());
 	/**
 	 * 各分组当前渲染的行数上限（渐进披露）。大库存量下 DOM 节点数直接决定交互
 	 * 延迟——实测 3072 行全渲染产生 ~15.7 万节点，任意点击的渲染耗时 1.6-2.6 秒。
@@ -225,9 +239,23 @@ export function useRecordings() {
 		selected.value = next;
 	}
 
+	/**
+	 * 切换指定主播分组的折叠状态，并立即持久化到浏览器。
+	 * 只存储当前仍处于折叠状态的用户名；重新展开后会从存储中移除。
+	 *
+	 * Toggle the collapsed state of a streamer group and immediately persist it
+	 * in the browser. Only usernames that remain collapsed are stored; expanding
+	 * a group removes it from storage again.
+	 *
+	 * Params：
+	 * - `username` (`string`)：目标分组的主播用户名 / Streamer username of the target group
+	 */
 	function toggleGroup(username: string) {
-		if (collapsedGroups.value.has(username)) collapsedGroups.value.delete(username);
-		else collapsedGroups.value.add(username);
+		const next = new Set(collapsedGroups.value);
+		if (next.has(username)) next.delete(username);
+		else next.add(username);
+		collapsedGroups.value = next;
+		saveCollapsedRecordingGroups(next);
 	}
 
 	/** 展开大分组时首轮渲染的行数 / Rows rendered initially when a large group is expanded */

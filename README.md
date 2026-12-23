@@ -40,7 +40,7 @@
 - **服务状态页**：持续探测各依赖服务（StripChat API、StripChat 浏览页、camgirlfinder、GitHub、各 CDN 域）的连通性与延时，ECG 式滚动曲线展示；探测走与生产相同的通道（代理 / ECH / 镜像按当前设置生效），直连与 ECH 双腿并列对比，提供商徽标按响应头自动识别
 - **资源占用页**：按进程树（主程序 / 模块 / ffmpeg / 其他，含模块唤起的子进程）实时统计 CPU、内存、PID、磁盘读写速率与 GPU 利用率及显存（Windows PDH / Linux fdinfo 采样），附系统网络收发卡与 CPU/内存/磁盘/网络/GPU 趋势图
 - **应用内通知面板**：主播改名与失效提醒、FFmpeg 安装/更新里程碑、版本更新提醒等事件入库展示
-- 录制文件页磁盘空间监控，剩余空间不足 5 GB 时高亮提示
+- 录制文件页磁盘空间监控，剩余空间不足 5 GB 时高亮提示；主播分组折叠状态仅记录收起项并持久化在浏览器或桌面 WebView 中，移除主播时自动清理
 - 双运行模式：可作为 Tauri 桌面应用或无头服务器通过浏览器访问
 - **桌面端 HiDPI**：遵循系统 Per-Monitor V2 缩放，高倍率显示器上按真实 DPI 锐利渲染，跨屏拖动时逐屏重缩放；启动窗口超出工作区时自动收缩
 - 基于 SSE 的实时 UI 更新，支持多客户端同步
@@ -238,7 +238,7 @@ FFmpeg-Builds-Full 分**平台轨**（linux 提供默认轨与 `-legacy` 兼容�
 
 ## 从源码构建
 
-**前置依赖：** Rust、Node.js (LTS)、[pnpm](https://pnpm.io/installation)（版本见根 `package.json` 的 `packageManager`，可用 `npm install -g pnpm@12.23.0` 安装）、ffmpeg（可选：缺失时程序启动后会自动下载到程序目录的 `tools` 文件夹）
+**前置依赖：** Rust、Node.js (LTS)、[pnpm](https://pnpm.io/installation)（版本见根 `package.json` 的 `packageManager`，可用 `npm install -g pnpm@12.30.1` 安装）、ffmpeg（可选：缺失时程序启动后会自动下载到程序目录的 `tools` 文件夹）
 
 **Windows 补充：** 需要可用的 CMake 与 C++ 构建环境（通常为 Visual Studio Build Tools 的 C++ 工作负载）。若 `PATH` 中没有 NASM，构建脚本会自动把固定版本、固定哈希校验的便携版 NASM 下载到 `build_tmp/build-tools/`，无需手动安装或改动系统 `PATH`；该机制适用于仓库脚本与 CI，直接绕过脚本执行 `cargo` 时仍需自行提供 NASM。
 

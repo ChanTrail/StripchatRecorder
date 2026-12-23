@@ -1,7 +1,7 @@
 {
 	"productName": "StripchatRecorder",
 	"mainBinaryName": "StripchatRecorder-Desktop",
-	"version": "0.6.0",
+	"version": "0.6.1",
 	"identifier": "com.chantrail.stripchat-recorder",
 	"build": {
 		"beforeDevCommand": "pnpm run dev",

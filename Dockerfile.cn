@@ -1,7 +1,7 @@
 FROM debian:latest AS builder
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.6.0" \
+      version="0.6.1" \
       description="Stripchat Recorder Docker builder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources
@@ -33,7 +33,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && \
 # pnpm pinned to the root package.json packageManager; bootstrapped via
 # Node's bundled npm (Node 25+ no longer ships corepack); both the bootstrap
 # and dependency fetches go through the China mirror
-RUN npm install -g pnpm@12.23.0 --registry=https://registry.npmmirror.com && \
+RUN npm install -g pnpm@12.30.1 --registry=https://registry.npmmirror.com && \
     pnpm config set registry https://registry.npmmirror.com
 
 ENV RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static \
@@ -63,7 +63,7 @@ RUN . /root/.cargo/env && pnpm run build
 FROM debian:latest
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.6.0" \
+      version="0.6.1" \
       description="Stripchat Recorder"
 
 RUN sed -i 's/deb.debian.org/mirrors.ustc.edu.cn/g' /etc/apt/sources.list.d/debian.sources

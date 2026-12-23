@@ -65,6 +65,21 @@ impl StripchatApi {
 		}
 	}
 
+	/// 返回 media-hls URL 的逻辑身份键 `(节点, 路径与查询)`：跨 TLD 的
+	/// 两种主机形态只要节点与剩余路径一致，就代表同一份清单/分片资源。
+	/// 非 media-hls 形态返回 None，调用方应退化为字面 URL 比较。
+	/// Return the logical identity key `(node, path-and-query)` of a
+	/// media-hls URL: the two host grammars across TLDs denote the same
+	/// playlist/segment resource when node and remaining path match.
+	/// Non-media-hls shapes return None, in which case callers should fall
+	/// back to literal URL comparison.
+	///
+	/// Params：
+	/// - `url` (`&str`)：待解析的 CDN URL / CDN URL to parse
+	pub(crate) fn media_url_identity(url: &str) -> Option<(String, String)> {
+		Self::parse_media_url(url)
+	}
+
 	/// 解析 media-hls 系 URL 为 (`b-hls-{node}`, `{rest}`)：
 	/// - `media-hls.{tld}/b-hls-{node}/{rest}`（.com/.media/.net/.org）
 	/// - `b-hls-{node}.doppiocdn.live/hls/{rest}`（.live 节点子域形态）
@@ -94,5 +109,43 @@ impl StripchatApi {
 			}
 		}
 		None
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::StripchatApi;
+
+	/// 同一节点与路径在 media-hls 主机形态和 .live 节点子域形态之间
+	/// 必须得到相同的逻辑身份键。
+	/// The same node and path must produce the same logical identity key in
+	/// both the media-hls host form and the .live node-subdomain form.
+	#[test]
+	fn media_url_identity_is_tld_independent() {
+		let media = "https://media-hls.doppiocdn.media/b-hls-12/155085418/155085418_240p.m3u8?playlistType=standard&psch=v2&pkey=test";
+		let live = "https://b-hls-12.doppiocdn.live/hls/155085418/155085418_240p.m3u8?playlistType=standard&psch=v2&pkey=test";
+		assert_eq!(
+			StripchatApi::media_url_identity(media),
+			StripchatApi::media_url_identity(live)
+		);
+	}
+
+	/// 节点或资源路径不同即不是同一逻辑 URL，不能因为主机形态可解析
+	/// 而被错误合并。
+	/// Different nodes or resource paths are different logical URLs and
+	/// must not be merged merely because both host forms parse successfully.
+	#[test]
+	fn media_url_identity_keeps_node_and_path_significant() {
+		let first = "https://media-hls.doppiocdn.media/b-hls-12/155085418/a.m3u8?x=1";
+		let other_node = "https://media-hls.doppiocdn.media/b-hls-13/155085418/a.m3u8?x=1";
+		let other_path = "https://media-hls.doppiocdn.media/b-hls-12/155085418/b.m3u8?x=1";
+		assert_ne!(
+			StripchatApi::media_url_identity(first),
+			StripchatApi::media_url_identity(other_node)
+		);
+		assert_ne!(
+			StripchatApi::media_url_identity(first),
+			StripchatApi::media_url_identity(other_path)
+		);
 	}
 }

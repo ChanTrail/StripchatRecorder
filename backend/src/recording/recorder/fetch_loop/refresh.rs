@@ -3,9 +3,10 @@
 //! - 预热刷新（proactive）：周期性地在后台重取清单 URL 并换上，使在用 URL
 //!   的「年龄」有上界，旧 URL 大概率在失效前就被替换；
 //! - 响应式刷新（reactive）：连续分片失败达到阈值、或清单拉取本身失败时，
-//!   经 `refresh_playlist_target` 重取 URL 并按结果更新轮询状态——换 URL
-//!   要重置媒体序号覆盖端点（防误报缺口）、按路径决定是否重排时间轴 seq
-//!   映射；不可录制/连续刷新失败达到上限时向主循环返回判停信号。
+//!   经 `refresh_playlist_target` 重取 URL 并按结果更新轮询状态——逻辑上
+//!   换 URL 要重置媒体序号覆盖端点（防误报缺口），需要重排时间轴时先挂起、
+//!   待新清单条目证明是否仍有重叠后再裁决；不可录制/连续刷新失败达到上限时
+//!   向主循环返回判停信号。
 //!
 //! Playlist-URL refresh orchestration submodule: the background warm refresh
 //! and the two reactive refresh paths.
@@ -16,11 +17,12 @@
 //! - Reactive refresh: when consecutive segment failures hit the threshold or
 //!   the playlist fetch itself fails, re-resolves the URL via
 //!   `refresh_playlist_target` and updates the polling state per outcome — a
-//!   URL swap resets the media-sequence coverage edge (no false gaps) and,
-//!   depending on the path, renumbers the timeline seq map; not-recordable or
-//!   too many refresh failures yield a stop verdict back to the main loop.
+//!   logical URL swap resets the media-sequence coverage edge (no false gaps),
+//!   while a needed timeline renumber stays pending until the new entries prove
+//!   whether they overlap the old map; not-recordable or too many refresh
+//!   failures yield a stop verdict back to the main loop.
 
-use super::super::{PlaylistRefresh, refresh_playlist_target};
+use super::super::{PlaylistRefresh, refresh_playlist_target, same_logical_playlist_url};
 use super::polling::WindowTrack;
 use super::segment::SegTimeline;
 use crate::core::error::{AppError, Result};
@@ -43,14 +45,15 @@ const WARM_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// 预热刷新一拍：收取上一轮后台任务结果，到期则 spawn 新一轮。每次 spawn
 /// 克隆的是当前 api 实例——代理/ECH/清晰度等设置变更随主循环的重建逻辑
-/// 自动传导到刷新任务。换上新 URL 时重置媒体序号覆盖端点、重排时间轴
-/// seq 映射并清零刷新失败计数。
+/// 自动传导到刷新任务。只有换上逻辑不同的新 URL 时才重置媒体序号覆盖端点、
+/// 挂起时间轴 seq 重编号裁决并清零刷新失败计数；等价 TLD 形态变化会被忽略。
 ///
 /// One warm-refresh tick: collects the previous round's background task
 /// result and spawns a new round when due. Each spawn clones the CURRENT api
 /// instance — proxy/ECH/resolution changes propagate automatically via the
-/// main loop's rebuild logic. A URL swap resets the media-sequence coverage
-/// edge, renumbers the timeline seq map and clears the refresh-failure count.
+/// main loop's rebuild logic. Only a logically different URL resets the
+/// media-sequence coverage edge, suspends the timeline renumber decision and
+/// clears the refresh-failure count; equivalent TLD host-form changes are ignored.
 ///
 /// Params：
 /// - `api` (`&StripchatApi`)：当前生效的 Stripchat API 客户端 / current Stripchat API client
@@ -97,7 +100,9 @@ pub(super) async fn warm_refresh_tick<F: Fn() -> Option<i64>>(
 	if warm_task.as_ref().is_none_or(|h| h.is_finished()) {
 		if let Some(h) = warm_task.take() {
 			match h.await {
-				Ok(Ok(new_url)) if new_url != *current_playlist_url => {
+				Ok(Ok(new_url))
+					if !same_logical_playlist_url(&new_url, current_playlist_url.as_str()) =>
+				{
 					tracing::info!(
 						"{}",
 						crate::tl!("recorder.playlistRefreshed", username = username)
@@ -107,10 +112,11 @@ pub(super) async fn warm_refresh_tick<F: Fn() -> Option<i64>>(
 					// URL 换了，MEDIA-SEQUENCE 可能换基线：重置覆盖端点防止误报
 					// URL swapped — media-sequence may rebase: reset coverage to avoid false gaps
 					window_track.covered_end = None;
-					// seq 编号可能随新清单重排：旧偏移映射作废，
-					// 累计端点保留（时间轴单向推进）
-					// seq numbering may restart with the new
-					// playlist: drop old offsets but keep the edge
+					// seq 编号可能随新清单重排：先挂起重编号裁决，
+					// 待下轮看到条目后按是否重叠决定是否丢弃旧偏移
+					// seq numbering may restart with the new playlist:
+					// suspend the decision until the next entries reveal
+					// whether the old offsets still overlap
 					seg_timeline.renumber();
 					*playlist_refresh_failures = 0;
 				}
@@ -201,12 +207,12 @@ pub(super) async fn handle_cdn_failure_refresh<F: Fn() -> Option<i64>>(
 		match refresh_playlist_target(api, username, known_model_id(), &*current_playlist_url).await
 		{
 			PlaylistRefresh::Swapped(new_url) => {
-				// 刷新后 URL 未变 = 媒体列表仍是刚失败的那条：
-				// 按刷新失败计数、不提前重试（保持正常轮询节奏）
-				// URL unchanged = media playlist is still the
-				// just-failed one: count as refresh failure and
-				// keep the normal cadence (no early retry)
-				if new_url == *current_playlist_url {
+				// 刷新后仍是同一逻辑 URL（含等价 TLD 形态）= 媒体列表
+				// 仍是刚失败的那条：按刷新失败计数、不提前重试
+				// Still the same logical URL (including equivalent TLD
+				// forms) = the media playlist is still the just-failed one:
+				// count as refresh failure and keep the normal cadence
+				if same_logical_playlist_url(&new_url, current_playlist_url.as_str()) {
 					*playlist_refresh_failures += 1;
 				} else {
 					tracing::info!(
@@ -218,10 +224,11 @@ pub(super) async fn handle_cdn_failure_refresh<F: Fn() -> Option<i64>>(
 					// URL 换了，MEDIA-SEQUENCE 可能换基线：重置覆盖端点防止误报
 					// URL swapped — media-sequence may rebase: reset coverage to avoid false gaps
 					window_track.covered_end = None;
-					// seq 编号可能随新清单重排：旧偏移映射作废，
-					// 累计端点保留（时间轴单向推进）
-					// seq numbering may restart with the new
-					// playlist: drop old offsets but keep the edge
+					// seq 编号可能随新清单重排：先挂起重编号裁决，
+					// 待下轮看到条目后按是否重叠决定是否丢弃旧偏移
+					// seq numbering may restart with the new playlist:
+					// suspend the decision until the next entries reveal
+					// whether the old offsets still overlap
 					seg_timeline.renumber();
 					*playlist_refresh_failures = 0;
 					*last_progress = Instant::now();
@@ -319,8 +326,9 @@ pub(super) async fn handle_poll_error_refresh<F: Fn() -> Option<i64>>(
 	*consecutive_cdn_failures = 0;
 	match refresh_playlist_target(api, username, known_model_id(), &*current_playlist_url).await {
 		PlaylistRefresh::Swapped(new_url) => {
-			// 同 URL = 无进展，按刷新失败计数 / Same URL = no progress, count as failure
-			if new_url == *current_playlist_url {
+			// 同一逻辑 URL（含等价 TLD 形态）= 无进展，按刷新失败计数 /
+			// Same logical URL (including equivalent TLD forms) = no progress, count as failure
+			if same_logical_playlist_url(&new_url, current_playlist_url.as_str()) {
 				*playlist_refresh_failures += 1;
 			} else {
 				tracing::info!(

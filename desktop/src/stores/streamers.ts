@@ -12,6 +12,7 @@
 import { defineStore } from "pinia";
 import { ref } from "vue";
 import { call, on } from "@/lib/api";
+import { removeCollapsedRecordingGroup } from "@/lib/collapsedRecordingGroups";
 import { toast, notify } from "@/composables/useNotify";
 import { useI18n } from "vue-i18n";
 
@@ -119,13 +120,19 @@ export const useStreamersStore = defineStore("streamers", () => {
 	}
 
 	/**
-	 * 从追踪列表中移除主播。
-	 * Remove a streamer from the tracking list.
+	 * 从追踪列表中移除主播，并清理该主播在录制文件页的浏览器本地折叠偏好。
+	 * Remove a streamer from the tracking list and clear that streamer's
+	 * browser-local collapse preference on the recordings page.
+	 *
+	 * Params：
+	 * - `username` (`string`)：主播用户名 / Streamer username
 	 */
 	async function removeStreamer(username: string) {
 		markLocal(`remove:${username}`);
 		await call("remove_streamer", { username });
 		streamers.value = streamers.value.filter((s) => s.username !== username);
+		// 后端删除成功后同步清理本地偏好；失败时保留原状态 / Clear the local preference only after backend deletion succeeds; failed removals leave it unchanged
+		removeCollapsedRecordingGroup(username);
 	}
 
 	/**
@@ -209,9 +216,14 @@ export const useStreamersStore = defineStore("streamers", () => {
 
 	/**
 	 * 批量移除主播，串行执行以保证顺序一致，返回失败数量。
-	 * Batch remove streamers serially to maintain consistency, returns failure count.
+	 * 每个删除成功的主播都会同步清理录制文件页的浏览器本地折叠偏好。
 	 *
-	 * @param usernames - 主播用户名列表 / List of streamer usernames
+	 * Batch remove streamers serially to maintain consistency and return the
+	 * failure count. Each successfully deleted streamer also has its browser-local
+	 * collapse preference on the recordings page cleared.
+	 *
+	 * Params：
+	 * - `usernames` (`string[]`)：主播用户名列表 / List of streamer usernames
 	 */
 	async function batchRemove(usernames: string[]): Promise<{ failed: number }> {
 		let failed = 0;
@@ -220,6 +232,8 @@ export const useStreamersStore = defineStore("streamers", () => {
 				markLocal(`remove:${u}`);
 				await call("remove_streamer", { username: u });
 				streamers.value = streamers.value.filter((s) => s.username !== u);
+				// 仅清理删除成功目标的折叠偏好 / Clear collapse preferences only for successfully removed targets
+				removeCollapsedRecordingGroup(u);
 			} catch {
 				failed++;
 			}
@@ -248,6 +262,8 @@ export const useStreamersStore = defineStore("streamers", () => {
 					toast(t("streamers.otherClientRemoved", { username: p.username }));
 				}
 				streamers.value = streamers.value.filter((s) => s.username !== p.username);
+				// 远端或其他客户端发起的删除同样需要清理本地偏好 / Removals initiated remotely or by another client must also clear the local preference
+				removeCollapsedRecordingGroup(p.username);
 			}),
 			on("status-update", (payload) => {
 				const p = payload as StatusUpdatePayload;

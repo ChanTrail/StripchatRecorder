@@ -1,7 +1,7 @@
 FROM debian:latest AS builder
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.6.0" \
+      version="0.6.1" \
       description="Stripchat Recorder Docker builder"
 
 RUN apt-get update && apt-get install -y \
@@ -30,7 +30,7 @@ RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - && \
 # 引导安装（Node 25+ 不再内置 corepack）/ pnpm pinned to the root
 # package.json packageManager; bootstrapped via Node's bundled npm (Node 25+
 # no longer ships corepack)
-RUN npm install -g pnpm@12.23.0
+RUN npm install -g pnpm@12.30.1
 
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && \
     . /root/.cargo/env
@@ -44,7 +44,7 @@ RUN . /root/.cargo/env && pnpm run build
 FROM debian:latest
 
 LABEL maintainer="chantrail@chantrail.com" \
-      version="0.6.0" \
+      version="0.6.1" \
       description="Stripchat Recorder"
 
 # fontconfig + fonts-dejavu-core：contact_sheet 模块的 drawtext 时间戳叠加

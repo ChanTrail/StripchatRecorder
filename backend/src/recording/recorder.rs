@@ -1,7 +1,7 @@
 //! 录制管理器 / Recording Manager
 //!
 //! 管理所有主播的录制会话生命周期，包括：
-//! - 启动/停止录制（HLS 分片下载 + fMP4 转 TS，转码委托给 `recording::ffmpeg_util`）
+//! - 启动/停止录制（HLS 分片下载并重封装为自初始化 fMP4 `.m4s`，ffmpeg 操作委托给 `recording::ffmpeg_util`）
 //! - 录制完成后自动触发后处理流水线
 //!
 //! ffmpeg/ffprobe 底层操作见 `recording::ffmpeg_util`；空目录清理见
@@ -12,8 +12,9 @@
 //! - `recorder::fetch_loop`：录制主循环与分片下载 / recording loop and segment download
 //!
 //! Manages the lifecycle of all streamer recording sessions, including:
-//! - Starting/stopping recordings (HLS segment download + fMP4 to TS; transcoding is
-//!   delegated to `recording::ffmpeg_util`)
+//! - Starting/stopping recordings (HLS segment download plus remuxing into
+//!   self-initializing fMP4 `.m4s`; ffmpeg operations are delegated to
+//!   `recording::ffmpeg_util`)
 //! - Automatically triggering the post-processing pipeline after recording completes
 //!
 //! Low-level ffmpeg/ffprobe operations live in `recording::ffmpeg_util`; empty-directory
@@ -33,7 +34,7 @@ use tokio::sync::mpsc;
 /// 单个录制会话的状态 / State of a single recording session
 #[derive(Debug, Clone)]
 pub struct RecordingSession {
-	/// 录制会话目录路径（存放 .ts 分片）/ Recording session directory path (stores .ts segments)
+	/// 录制会话目录路径（存放 .m4s 分片）/ Recording session directory path (stores .m4s segments)
 	pub dir_path: PathBuf,
 	/// 录制开始时间 / Recording start time
 	pub started_at: chrono::DateTime<chrono::Local>,
@@ -92,33 +93,63 @@ enum PlaylistRefresh {
 	Failed(String),
 }
 
+/// 判断两个播放列表 URL 是否指向同一逻辑资源。media-hls 的同一节点与
+/// 路径可经多个 TLD/主机形态访问；这些字面不同的 URL 对录制状态完全
+/// 等价，不应触发“换 URL”一类的时间轴/覆盖状态重置。无法解析为
+/// media-hls 形态时退化为字面比较。
+/// Judge whether two playlist URLs point at the same logical resource.
+/// The same media-hls node and path is reachable through multiple
+/// TLD/host forms; those literally different URLs are fully equivalent
+/// for recording state and must not trigger timeline/coverage resets as
+/// a "URL swap". Non-media-hls shapes fall back to literal comparison.
+///
+/// Params：
+/// - `left` (`&str`)：第一个播放列表 URL / first playlist URL
+/// - `right` (`&str`)：第二个播放列表 URL / second playlist URL
+fn same_logical_playlist_url(left: &str, right: &str) -> bool {
+	if left == right {
+		return true;
+	}
+	match (
+		StripchatApi::media_url_identity(left),
+		StripchatApi::media_url_identity(right),
+	) {
+		(Some(left_key), Some(right_key)) => left_key == right_key,
+		_ => false,
+	}
+}
+
 /// 响应式播放列表刷新：先试轻量 `get_playlist_url`（CDN TLD 竞速，约 1s 完成）
-/// 直取新 URL；**仅当 URL 与当前不同才算命中**——`get_playlist_url` 只解析
-/// master 列表、从不验证媒体 URL 本身，主播转私密/下播时它会照常返回
-/// 同一个 URL；相同 URL 意味着媒体列表仍处于刚失败的状态，不构成进展，
-/// 此时继续走慢路径 `get_stream_info` 拿状态诊断（能识别不可录制并正常
-/// 结束，而不是拿死 URL 做 300ms 级热循环）。快路径失败也回退慢路径。
+/// 直取新 URL；**仅当它与当前 URL 不是同一逻辑资源才算命中**——
+/// `get_playlist_url` 只解析 master 列表、从不验证媒体 URL 本身，主播转
+/// 私密/下播时它会照常返回同一个 URL；CDN 竞速赢家在等价 TLD 之间摆动
+/// 也只是字面变化，同样不构成进展。此时继续走慢路径 `get_stream_info`
+/// 拿状态诊断（能识别不可录制并正常结束，而不是拿死 URL 做 300ms 级热
+/// 循环）。快路径失败也回退慢路径。
 ///
 /// Reactive playlist refresh: try the light `get_playlist_url` first (CDN TLD
-/// race, ~1s) for a fresh URL — **only a DIFFERENT url counts as a hit**:
-/// `get_playlist_url` merely parses the master playlist and never validates
-/// the media URL itself, so when a streamer goes private/offline it happily
-/// returns the identical URL. An identical URL means the media playlist is in
-/// the same just-failed state — no progress — so fall through to the slow
-/// `get_stream_info` path for status diagnostics (which detects
-/// not-recordable and exits cleanly instead of hot-looping on a dead URL
-/// every ~300ms). Fast-path failure also falls back to the slow path.
+/// race, ~1s) for a fresh URL — **only a URL that is not the same logical
+/// resource counts as a hit**: `get_playlist_url` merely parses the master
+/// playlist and never validates the media URL itself, so when a streamer
+/// goes private/offline it happily returns the identical URL. A winner
+/// oscillating among equivalent CDN TLDs is only a literal change too —
+/// no progress. Fall through to the slow `get_stream_info` path for
+/// status diagnostics (which detects not-recordable and exits cleanly
+/// instead of hot-looping on a dead URL every ~300ms). Fast-path failure
+/// also falls back to the slow path.
 async fn refresh_playlist_target(
 	api: &StripchatApi,
 	username: &str,
 	model_id: Option<i64>,
 	current_url: &str,
 ) -> PlaylistRefresh {
-	// 快路径：model_id 已知且拿到**不同** URL 才算命中
-	// Fast path: only a DIFFERENT url (with known model_id) counts
+	// 快路径：model_id 已知且拿到**逻辑上不同**的 URL 才算命中；
+	// 等价 TLD 主机形态变化不算进展
+	// Fast path: only a LOGICALLY different url (with known model_id)
+	// counts; equivalent TLD host-form changes are not progress
 	if let Some(mid) = model_id
 		&& let Ok(url) = api.get_playlist_url(username, mid).await
-		&& url != current_url
+		&& !same_logical_playlist_url(&url, current_url)
 	{
 		return PlaylistRefresh::Swapped(url);
 	}
@@ -198,5 +229,33 @@ impl RecorderManager {
 			.values()
 			.map(|s| (s.dir_path.clone(), s.started_at))
 			.collect()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::same_logical_playlist_url;
+
+	/// 跨 TLD/主机形态但节点与路径相同的清单 URL 必须视为同一逻辑资源。
+	/// Playlist URLs with the same node and path across TLD/host forms must
+	/// count as the same logical resource.
+	#[test]
+	fn logical_playlist_url_ignores_equivalent_tld_form() {
+		let media = "https://media-hls.doppiocdn.net/b-hls-25/294845849/294845849_240p.m3u8?playlistType=standard&psch=v2&pkey=test";
+		let live = "https://b-hls-25.doppiocdn.live/hls/294845849/294845849_240p.m3u8?playlistType=standard&psch=v2&pkey=test";
+		assert!(same_logical_playlist_url(media, live));
+	}
+
+	/// 节点、路径或查询不同的 URL 仍是逻辑上不同的资源。
+	/// URLs differing in node, path or query remain logically different resources.
+	#[test]
+	fn logical_playlist_url_keeps_real_resource_changes_significant() {
+		let base = "https://media-hls.doppiocdn.net/b-hls-25/294845849/a.m3u8?x=1";
+		let node_changed = "https://media-hls.doppiocdn.net/b-hls-26/294845849/a.m3u8?x=1";
+		let path_changed = "https://media-hls.doppiocdn.net/b-hls-25/294845849/b.m3u8?x=1";
+		let query_changed = "https://media-hls.doppiocdn.net/b-hls-25/294845849/a.m3u8?x=2";
+		assert!(!same_logical_playlist_url(base, node_changed));
+		assert!(!same_logical_playlist_url(base, path_changed));
+		assert!(!same_logical_playlist_url(base, query_changed));
 	}
 }

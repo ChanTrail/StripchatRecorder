@@ -40,7 +40,7 @@ A self-hosted Stripchat live stream recorder with a web-based management UI. Sup
 - **Service status page**: continuously probes connectivity and latency of every dependency (StripChat API, StripChat browse page, camgirlfinder, GitHub, CDN domains) with ECG-style rolling graphs; probes go through the same channels as production (proxy / ECH / mirror per current settings), plain and ECH legs side by side, with provider badges auto-detected from response headers
 - **Resource usage page**: per-process-tree stats (main / module / ffmpeg / other, including grandchildren spawned by modules) — CPU, memory, PID, disk read/write rates, and GPU utilization & VRAM (sampled via Windows PDH / Linux fdinfo); plus a system network card and pinned CPU/memory/disk/network/GPU trend charts
 - **In-app notification panel**: persisted events such as streamer renames and dead-streamer alerts, FFmpeg install/update milestones, and new-version notices
-- Disk space monitoring on the recordings page, with a warning highlight when less than 5 GB remains
+- Disk space monitoring on the recordings page, with a warning highlight when less than 5 GB remains; streamer group collapse state stores only collapsed groups in browser or desktop WebView storage and is cleaned up automatically when a streamer is removed
 - Dual runtime: Tauri desktop app or headless server accessible via browser
 - **Desktop HiDPI**: follows the system's Per-Monitor V2 scaling — crisp rendering at the real DPI on high-scale monitors and per-monitor rescaling when dragged across screens; the startup window shrinks automatically when it would overflow the work area
 - Real-time UI updates via Server-Sent Events with multi-client sync
@@ -238,7 +238,7 @@ FFmpeg-Builds-Full publishes **platform tracks** (linux ships a default track an
 
 ## Building from Source
 
-**Prerequisites:** Rust, Node.js (LTS), [pnpm](https://pnpm.io/installation) (version pinned by `packageManager` in the root `package.json`; install with `npm install -g pnpm@12.23.0`), ffmpeg (optional: if missing, the program automatically downloads it into the `tools` folder next to the program on startup)
+**Prerequisites:** Rust, Node.js (LTS), [pnpm](https://pnpm.io/installation) (version pinned by `packageManager` in the root `package.json`; install with `npm install -g pnpm@12.30.1`), ffmpeg (optional: if missing, the program automatically downloads it into the `tools` folder next to the program on startup)
 
 **Windows note:** A working CMake installation and C++ build environment are required (typically the C++ workload in Visual Studio Build Tools). If NASM is not available on `PATH`, the build scripts automatically download a pinned-version, hash-verified portable copy into `build_tmp/build-tools/`; no manual installation or system `PATH` change is needed. This mechanism covers the repository scripts and CI; when invoking `cargo` directly and bypassing the scripts, you still need to provide NASM yourself.
 
